@@ -43,6 +43,11 @@ verify_release() {
         printf '%s\n' 'The upscaler basename must link to the single provider PE.' >&2
         return 1
     }
+    [ "$(readlink "$release_dir/lib/wine/aarch64-windows/amd_fidelityfx_loader_dx12.dll")" = \
+      ../x86_64-windows/amd_fidelityfx_loader_dx12.dll ] || {
+        printf '%s\n' 'The Apple CrossArchitecture loader link is missing or incorrect.' >&2
+        return 1
+    }
     [ -f "$release_dir/LICENSE" ] || return 1
     [ -f "$release_dir/licenses/THIRD-PARTY-NOTICES.txt" ] || return 1
     if [ -e "$release_dir/game" ] || [ -e "$release_dir/optional-frame-generation" ] ||

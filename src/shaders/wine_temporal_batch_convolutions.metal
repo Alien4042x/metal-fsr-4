@@ -6,24 +6,44 @@ using namespace metal;
 #pragma clang fp contract(off)
 constant bool batchTrace [[function_constant(1)]];
 struct BatchConvShape {uint width;uint height;};
+// Stage each tile once for a single 32-lane SIMD group. All offsets are
+// multiples of four channels. Signed INT8 values are exactly representable
+// in half, and the dot products still accumulate into FP32.
+template<uint IC, uint K, bool Upscale>
+inline void dotTile(device const char* input, constant char* weights,
+                    uint width, uint count, uint first, uint lane,
+                    threadgroup half4* pixels, threadgroup half4* filters,
+                    threadgroup float* result) {
+    for(uint i=lane;i<8*K/4;i+=32) {
+        uint p=first+i/(K/4), c=i%(K/4)*4;
+        uint offset=p*IC+c;
+        if(!Upscale) {
+            uint x=p%(width/2)*2, y=p/(width/2)*2, tap=c/IC;
+            offset=((y+tap/2)*width+x+tap%2)*IC+c%IC;
+        }
+        pixels[i]=p<count ? half4(*reinterpret_cast<device const char4*>(input+offset)) : half4(0);
+        filters[i]=half4(*reinterpret_cast<constant const char4*>(weights+4*i));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 acc(0.f);
+    for(uint k=0;k<K;k+=8) {
+        simdgroup_half8x8 aa,bb;
+        simdgroup_load(aa,reinterpret_cast<threadgroup half*>(pixels)+k,K);
+        simdgroup_load(bb,reinterpret_cast<threadgroup half*>(filters)+k,K,ulong2(0),true);
+        simdgroup_multiply_accumulate(acc,aa,bb,acc);
+    }
+    simdgroup_store(acc,result,8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
 kernel void pass3402(device const char* input [[buffer(0)]],constant char* weights [[buffer(1)]],
  constant float* bias [[buffer(2)]],constant float* scales [[buffer(3)]],
  device int* sums [[buffer(4)]],device char* values [[buffer(5)]],
  constant BatchConvShape& shape [[buffer(6)]],uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
- threadgroup float a[64],b[64],r[64];
- simdgroup_float8x8 acc(0.f);
  const uint IC=16,OC=32,K=64;uint first=group.x*8;
  uint ow=shape.width/2,count=ow*(shape.height/2);
- for(uint k=0;k<K;k+=8){for(uint j=lane;j<64;j+=32){uint p=first+j/8,t=k+j%8;
-  uint x=p%ow*2,y=p/ow*2,tap=t/IC;
-  a[j]=p<count?float(input[((y+tap/2)*shape.width+x+tap%2)*IC+t%IC]):0.f;
-  b[j]=float(weights[(group.y*8+j%8)*K+k+j/8]);
- }
- threadgroup_barrier(mem_flags::mem_threadgroup);
- simdgroup_float8x8 aa,bb;simdgroup_load(aa,a,8);simdgroup_load(bb,b,8);simdgroup_multiply_accumulate(acc,aa,bb,acc);
- threadgroup_barrier(mem_flags::mem_threadgroup);
- }
- simdgroup_store(acc,r,8);threadgroup_barrier(mem_flags::mem_threadgroup);
+ threadgroup half4 pixels[8*K/4],filters[8*K/4];
+ threadgroup float r[64];
+ dotTile<IC,K,false>(input,weights+group.y*8*K,shape.width,count,first,lane,pixels,filters,r);
  for(uint j=lane;j<64;j+=32){uint parent=first+j/8,c=group.y*8+j%8;if(parent>=count)continue;
  uint p=parent;
  uint i=p*OC+c;float sum=r[j];if(batchTrace)sums[i]=int(sum);
@@ -34,20 +54,11 @@ kernel void pass6402(device const char* input [[buffer(0)]],constant char* weigh
  constant float* bias [[buffer(2)]],constant float* scales [[buffer(3)]],
  device int* sums [[buffer(4)]],device char* values [[buffer(5)]],
  constant BatchConvShape& shape [[buffer(6)]],uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
- threadgroup float a[64],b[64],r[64];
- simdgroup_float8x8 acc(0.f);
  const uint IC=32,OC=64,K=128;uint first=group.x*8;
  uint ow=shape.width/2,count=ow*(shape.height/2);
- for(uint k=0;k<K;k+=8){for(uint j=lane;j<64;j+=32){uint p=first+j/8,t=k+j%8;
-  uint x=p%ow*2,y=p/ow*2,tap=t/IC;
-  a[j]=p<count?float(input[((y+tap/2)*shape.width+x+tap%2)*IC+t%IC]):0.f;
-  b[j]=float(weights[(group.y*8+j%8)*K+k+j/8]);
- }
- threadgroup_barrier(mem_flags::mem_threadgroup);
- simdgroup_float8x8 aa,bb;simdgroup_load(aa,a,8);simdgroup_load(bb,b,8);simdgroup_multiply_accumulate(acc,aa,bb,acc);
- threadgroup_barrier(mem_flags::mem_threadgroup);
- }
- simdgroup_store(acc,r,8);threadgroup_barrier(mem_flags::mem_threadgroup);
+ threadgroup half4 pixels[8*K/4],filters[8*K/4];
+ threadgroup float r[64];
+ dotTile<IC,K,false>(input,weights+group.y*8*K,shape.width,count,first,lane,pixels,filters,r);
  for(uint j=lane;j<64;j+=32){uint parent=first+j/8,c=group.y*8+j%8;if(parent>=count)continue;
  uint p=parent;
  uint i=p*OC+c;float sum=r[j];if(batchTrace)sums[i]=int(sum);
@@ -55,19 +66,11 @@ kernel void pass6402(device const char* input [[buffer(0)]],constant char* weigh
  }
 }
 kernel void ct9402(device const char* input[[buffer(0)]],device const char* skip[[buffer(1)]],constant char* weights[[buffer(2)]],constant float* bias[[buffer(3)]],constant float* s[[buffer(4)]],device int* sums[[buffer(5)]],device char* output[[buffer(6)]],constant BatchConvShape& shape[[buffer(7)]],uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]){
- threadgroup float a[64],b[64],r[64];
- simdgroup_float8x8 acc(0.f);
  const uint IC=64,OC=32,K=64;uint first=group.x*8;
  uint count=shape.width*shape.height,ow=shape.width*2;
- for(uint k=0;k<K;k+=8){for(uint j=lane;j<64;j+=32){uint p=first+j/8,t=k+j%8;
-  a[j]=p<count?float(input[p*IC+t]):0.f;
-  b[j]=float(weights[group.z*OC*IC+(group.y*8+j%8)*IC+k+j/8]);
- }
- threadgroup_barrier(mem_flags::mem_threadgroup);
- simdgroup_float8x8 aa,bb;simdgroup_load(aa,a,8);simdgroup_load(bb,b,8);simdgroup_multiply_accumulate(acc,aa,bb,acc);
- threadgroup_barrier(mem_flags::mem_threadgroup);
- }
- simdgroup_store(acc,r,8);threadgroup_barrier(mem_flags::mem_threadgroup);
+ threadgroup half4 pixels[8*K/4],filters[8*K/4];
+ threadgroup float r[64];
+ dotTile<IC,K,true>(input,weights+group.z*OC*IC+group.y*8*K,shape.width,count,first,lane,pixels,filters,r);
  for(uint j=lane;j<64;j+=32){uint parent=first+j/8,c=group.y*8+j%8;if(parent>=count)continue;
  uint p=(parent/shape.width*2+group.z/2)*ow+parent%shape.width*2+group.z%2;
  uint i=p*OC+c;float sum=r[j];if(batchTrace)sums[i]=int(sum);
@@ -75,19 +78,11 @@ kernel void ct9402(device const char* input[[buffer(0)]],device const char* skip
  }
 }
 kernel void ct11402(device const char* input[[buffer(0)]],device const char* skip[[buffer(1)]],constant char* weights[[buffer(2)]],constant float* bias[[buffer(3)]],constant float* s[[buffer(4)]],device int* sums[[buffer(5)]],device char* output[[buffer(6)]],constant BatchConvShape& shape[[buffer(7)]],uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]){
- threadgroup float a[64],b[64],r[64];
- simdgroup_float8x8 acc(0.f);
  const uint IC=32,OC=16,K=32;uint first=group.x*8;
  uint count=shape.width*shape.height,ow=shape.width*2;
- for(uint k=0;k<K;k+=8){for(uint j=lane;j<64;j+=32){uint p=first+j/8,t=k+j%8;
-  a[j]=p<count?float(input[p*IC+t]):0.f;
-  b[j]=float(weights[group.z*OC*IC+(group.y*8+j%8)*IC+k+j/8]);
- }
- threadgroup_barrier(mem_flags::mem_threadgroup);
- simdgroup_float8x8 aa,bb;simdgroup_load(aa,a,8);simdgroup_load(bb,b,8);simdgroup_multiply_accumulate(acc,aa,bb,acc);
- threadgroup_barrier(mem_flags::mem_threadgroup);
- }
- simdgroup_store(acc,r,8);threadgroup_barrier(mem_flags::mem_threadgroup);
+ threadgroup half4 pixels[8*K/4],filters[8*K/4];
+ threadgroup float r[64];
+ dotTile<IC,K,true>(input,weights+group.z*OC*IC+group.y*8*K,shape.width,count,first,lane,pixels,filters,r);
  for(uint j=lane;j<64;j+=32){uint parent=first+j/8,c=group.y*8+j%8;if(parent>=count)continue;
  uint p=(parent/shape.width*2+group.z/2)*ow+parent%shape.width*2+group.z%2;
  uint i=p*OC+c;float sum=r[j];if(batchTrace)sums[i]=int(sum);

@@ -10,10 +10,13 @@
 #include <cstring>
 #include <stdexcept>
 #include "fsr4_full_metal_abi.h"
+#ifndef WF_FSR412_CUBE
 #include "fsr4_metal_network_ct_packed.hpp"
+#endif
 // WineForge-Internal: fsr4/full-native-frame-owned-transport-v1.
 static id<MTLDevice> device;
 static void need(bool x,const char* why){if(!x)throw std::runtime_error(why);}
+#ifndef WF_FSR412_CUBE
 struct Resize16Params {uint32_t srcWidth,srcHeight,srcStride,dstWidth,dstHeight,dstStride;};
 static unsigned neuralHeightCap(){
  const char* value=std::getenv("METAL_FSR4_NEURAL_HEIGHT");
@@ -23,6 +26,7 @@ static unsigned neuralHeightCap(){
  need(false,"METAL_FSR4_NEURAL_HEIGHT supports only 720 or 1080");
  return 0;
 }
+#endif
 static id<MTLBuffer> alias(uint64_t ptr,uint64_t bytes,bool write){
  need(ptr&&bytes&&bytes<=80ull*1024*1024&&ptr%getpagesize()==0&&bytes%getpagesize()==0,"bounded page-aligned graph map");
  mach_vm_address_t base=ptr;mach_vm_size_t size=0;vm_region_basic_info_data_64_t info{};
@@ -34,6 +38,9 @@ static id<MTLBuffer> alias(uint64_t ptr,uint64_t bytes,bool write){
  need(b&&b.contents==(void*)(uintptr_t)ptr,"exact graph alias");return b;
 }
 
+#ifdef WF_FSR412_CUBE
+#include "../../experimental/fsr412/cube_runtime.hpp"
+#else
 class FullMetalContext {
  id<MTLCommandQueue> queue;
  id<MTLComputePipelineState> prepare,reconstruct,sharpen,resize16;
@@ -105,10 +112,17 @@ public:
   lastW=p.width;lastH=p.height;lastRW=p.renderWidth;lastRH=p.renderHeight;lastExposure=p.exposure;
  }
 };
+#endif
 static std::unique_ptr<FullMetalContext> context;
 static int32_t invoke(void* ptr){@autoreleasepool{auto a=(FullMetalArgs*)ptr;try{
  need(a&&a->version==1&&a->size==sizeof(*a),"full ABI");a->completed=0;a->pending=0;a->validated=0;a->error[0]=0;
- if(a->op==0){need(!context,"one lab context");context=std::make_unique<FullMetalContext>(a);}
+ if(a->op==0){need(!context,"one lab context");context=std::make_unique<FullMetalContext>(a);
+#ifdef WF_FSR412_CUBE
+  a->modelVersion=0x040102;
+#else
+  a->modelVersion=0x040002;
+#endif
+ }
  else if(a->op==1){need(bool(context),"full native context");context->execute(a);}
  else if(a->op==2){context.reset();device=nil;}
  else throw std::runtime_error("full op");a->completed=1;fflush(stdout);return 0;

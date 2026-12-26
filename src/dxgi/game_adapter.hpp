@@ -8,6 +8,11 @@
 #include <algorithm>
 #include <memory>
 #include <atomic>
+#include <string>
+#include "rife_queue_observer.hpp"
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+#include "present_counters.hpp"
+#endif
 namespace wfGameFg {
 thread_local bool insideSdk=false;
 struct SdkScope {bool previous=insideSdk;SdkScope(){insideSdk=true;}~SdkScope(){insideSdk=previous;}};
@@ -40,8 +45,36 @@ public:
  UINT contextFlags=0;
  bool prepared=false,pendingPrepare=false,broken=false;
  unsigned missingHudlessReports=0;
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+ PresentCounters counters;
+#endif
  ffxDispatchDescFrameGenerationPrepareV2 pendingInput{};
  ID3D12Resource* hudlessBuffers[2]{};bool hudlessStates[2]{};unsigned hudlessCaptures=0;
+ struct QueueCapture {
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  UINT64 completion=0;
+ };
+ std::array<QueueCapture,2> queueCaptures;
+ Microsoft::WRL::ComPtr<ID3D12Fence> captureFence;
+ UINT64 captureSerial=0;
+ const bool amdQueueCapture=wfFgQueueMode::amdBoundaryRequested();
+#ifdef WF_FG401_GAME
+ const bool test401=wfGame401::requested();
+ wfGame401::Startup startup401;
+ UINT actualWidth=0,actualHeight=0;
+#endif
+ void prepareGame(ffxDispatchDescFrameGenerationPrepareV2 input,bool enabled,FfxApiResource clean={}){
+#ifdef WF_FG401_GAME
+  if(test401){
+   wfGame401::prepare(fg,input,enabled,clean);
+   if(enabled)wfCamera401::prepared(queue,fg.frames-1);
+   return;
+  }
+#endif
+  fg.prepareLegacy(input,enabled,clean);
+ }
+ bool queueCaptureFailed=false;
  std::atomic<ID3D12Resource*> capturedScene{nullptr};
  std::atomic<uint64_t> capturedFrameID{UINT64_MAX};
  struct RtvBinding {SIZE_T handle;ID3D12Resource* resource;};
@@ -89,9 +122,10 @@ public:
  static bool captureRequested(){char v[2]{};return GetEnvironmentVariableA("METAL_FG_CAPTURE_HUDLESS",v,2)==1&&v[0]=='1';}
  void releaseHudless(){for(auto& r:hudlessBuffers)if(r){r->Release();r=nullptr;}hudlessStates[0]=hudlessStates[1]=false;}
  // Exact current backbuffer identity is required; size alone is insufficient.
- bool captureBeforeUi(ID3D12GraphicsCommandList* list,ID3D12Resource* color,D3D12_RESOURCE_STATES before,const char* boundary="upscale_list_close"){
+ bool captureBeforeUi(ID3D12GraphicsCommandList* list,ID3D12Resource* color,D3D12_RESOURCE_STATES before,
+                      const char* boundary="upscale_list_close"){
   std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;
-  if(!captureRequested()||!pendingPrepare)return false;
+  if(!captureRequested()||!pendingPrepare||queueCaptureFailed)return false;
   ID3D12Resource* back=nullptr;if(FAILED(inner->GetBuffer(inner->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back))))return false;
   const bool match=back==color;back->Release();if(!match)return false;
   // AMD Resource Lifetime: async HUDLess input must be double buffered.
@@ -104,7 +138,10 @@ public:
   transition(hudless,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);hudlessReadable=true;
   transition(color,D3D12_RESOURCE_STATE_COPY_SOURCE,before);
   try {
-   fg.prepareLegacy(pendingInput,true,ffxApiGetResourceDX12(hudless,FFX_API_RESOURCE_STATE_COMPUTE_READ));
+   // The HUD boundary may belong to a later recording. Prepare on the same
+   // list as the clean scene copy so it sees the completed HUD-less texture.
+   auto prepare=pendingInput;prepare.commandList=list;
+   prepareGame(prepare,true,ffxApiGetResourceDX12(hudless,FFX_API_RESOURCE_STATE_COMPUTE_READ));
    if(metalFx)metalFx->notePreparedFrame(fg.legacySerial);
    capturedScene.store(hudless,std::memory_order_release);
    capturedFrameID.store(fg.legacySerial,std::memory_order_release);
@@ -112,6 +149,52 @@ public:
   }catch(...){clearPending();throw;}
   if(++hudlessCaptures<=4||hudlessCaptures%128==0)fprintf(stderr,"FG_HUDLESS_CAPTURE count=%u source=current_backbuffer boundary=%s buffers=2 slot=%u width=%u height=%u\n",hudlessCaptures,boundary,slot,desc.Width,desc.Height);
   return true;
+ }
+
+ const char* captureAtQueueBoundary(const wfHudTrace::EdgePlan& plan){
+  const bool amd=amdQueueCapture&&!metalFx&&
+      (fg.activeProvider==fg.legacyProvider || (fg.requireAmd401&&fg.activeProvider==fg.amd401Id));
+  if((!rife&&!amd)||!pendingPrepare||broken||queueCaptureFailed)return "capture_not_pending";
+  auto& slot=queueCaptures[fg.frames%queueCaptures.size()];
+  if(slot.completion){
+   const auto completed=captureFence->GetCompletedValue();
+   if(completed==UINT64_MAX){queueCaptureFailed=true;return "device_removed";}
+   if(completed<slot.completion)return "capture_allocator_busy";
+  }
+  try{
+   const auto node=queue->GetDesc().NodeMask;
+   if(!captureFence)FrameGenerationBridge::check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,
+                                                                   IID_PPV_ARGS(&captureFence)),"HUD queue fence");
+   if(!slot.list){
+    FrameGenerationBridge::check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 IID_PPV_ARGS(&slot.allocator)),"HUD queue allocator");
+    FrameGenerationBridge::check(device->CreateCommandList(node,D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                 slot.allocator.Get(),nullptr,IID_PPV_ARGS(&slot.list)),"HUD queue list");
+   }else{
+    FrameGenerationBridge::check(slot.allocator->Reset(),"HUD queue allocator reset");
+    FrameGenerationBridge::check(slot.list->Reset(slot.allocator.Get(),nullptr),"HUD queue list reset");
+   }
+   const bool captured=captureBeforeUi(slot.list.Get(),plan.target.Get(),plan.before,"next_queue_list");
+   FrameGenerationBridge::check(slot.list->Close(),"HUD queue list close");
+   if(!captured)return "capture_target_changed";
+   ID3D12CommandList* copy=slot.list.Get();
+   wfRifeQueue::Split::queueOriginal(queue,1,&copy);
+   slot.completion=++captureSerial;
+   FrameGenerationBridge::check(queue->Signal(captureFence.Get(),slot.completion),"HUD queue signal");
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+   counters.copiedAtQueue();
+#endif
+   return rife?"prepared_rife":"prepared_amd";
+  }catch(const std::exception& e){
+#ifdef WF_FG401_GAME
+   if(test401)wfGame401::log("ERROR capture=%s",e.what());
+#endif
+   fprintf(stderr,"FG_HUDLESS_CAPTURE_ERROR boundary=next_queue_list reason=%s\n",e.what());
+   queueCaptureFailed=true;prepared=false;
+   capturedFrameID.store(UINT64_MAX,std::memory_order_release);capturedScene.store(nullptr,std::memory_order_release);
+   clearPending();
+   return "queue_capture_failed";
+  }
  }
 
  DXGI_COLOR_SPACE_TYPE colorSpace=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -124,15 +207,62 @@ public:
   DWORD wait=SUCCEEDED(hr)?WaitForSingleObject(event,10000):WAIT_FAILED;
   CloseHandle(event);fence->Release();FrameGenerationBridge::need(wait==WAIT_OBJECT_0,"FG game queue idle");
  }
- void disable(){clearPending();if(fg.context&&fg.enabledLast){ffxDispatchDescFrameGenerationPrepareV2 empty{};fg.prepareLegacy(empty,false);}prepared=false;}
+ void disable(){
+  wfHudTrace::endRuntimeFrame(this);
+  clearPending();
+  if(fg.context&&fg.enabledLast){
+   ffxDispatchDescFrameGenerationPrepareV2 empty{};
+   // The enabled -> disabled transition drains the SDK's presentation queue.
+   prepareGame(empty,false);
+#if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
+   if(test401)startup401.retire();
+#endif
+  }
+  prepared=false;
+ }
  void resetContext(bool retainRife=false){capturedFrameID.store(UINT64_MAX,std::memory_order_release);capturedScene.store(nullptr,std::memory_order_release);disable();fg.drain();idle();if(rife){if(retainRife)rife->resetHistory();else rife.reset();}metalFx.reset();releaseHudless();if(fg.context){FrameGenerationBridge::need(fg.destroy(&fg.context,nullptr)==0,"FG game context destroy");fg.context=nullptr;}fg.enabledLast=false;}
- ~Swap(){SdkScope scope;try {std::lock_guard<std::recursive_mutex> l(mutex);idle();fg.close();releaseHudless();}catch(const std::exception& e){fprintf(stderr,"FG_GAME_QUARANTINE cleanup=%s resources_retained_until_process_exit=1\n",e.what());(void)fgOwner.release();inner=nullptr;device=nullptr;queue=nullptr;}if(inner)inner->Release();if(device)device->Release();if(queue)queue->Release();}
+ ~Swap(){
+#ifdef WF_FG401_GAME
+  startup401.finish();
+  if(test401)wfCamera401::stop(queue);
+#endif
+  SdkScope scope;
+  try {
+   std::lock_guard<std::recursive_mutex> l(mutex);
+   wfHudTrace::endRuntimeFrame(this);
+#if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
+   if(test401&&startup401.state){
+    try {fg.drain();}catch(...){startup401.retire(true);throw;}
+    startup401.retire(true);
+    FrameGenerationBridge::need(!startup401.state->worker.failed(),"async teardown");
+   }
+#endif
+   idle();fg.close();releaseHudless();
+#if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
+   if(test401&&startup401.state){
+    auto* session=startup401.state;
+    wfGame401::live.compare_exchange_strong(session,nullptr);
+   }
+#endif
+  }catch(const std::exception& e){
+   fprintf(stderr,"FG_GAME_QUARANTINE cleanup=%s resources_retained_until_process_exit=1\n",e.what());
+   (void)fgOwner.release();
+   for(auto& copy:queueCaptures){copy.list.Detach();copy.allocator.Detach();}
+   captureFence.Detach();inner=nullptr;device=nullptr;queue=nullptr;
+  }
+  if(inner)inner->Release();if(device)device->Release();if(queue)queue->Release();
+ }
  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** result) override {
   if(!result)return E_POINTER;*result=nullptr;
   if(iid==__uuidof(IUnknown)||iid==__uuidof(IDXGIObject)||iid==__uuidof(IDXGIDeviceSubObject)||iid==__uuidof(IDXGISwapChain)||iid==__uuidof(IDXGISwapChain1)||iid==__uuidof(IDXGISwapChain2)||iid==__uuidof(IDXGISwapChain3)||iid==__uuidof(IDXGISwapChain4)){*result=static_cast<IDXGISwapChain4*>(this);AddRef();return S_OK;}
   return E_NOINTERFACE;
  }
  ULONG STDMETHODCALLTYPE AddRef() override {return ++refs;}
+ bool tryAddRef(){
+  auto count=refs.load();
+  while(count&&!refs.compare_exchange_weak(count,count+1)){}
+  return count!=0;
+ }
  ULONG STDMETHODCALLTYPE Release() override {ULONG count=--refs;if(!count){{std::lock_guard<std::mutex> l(registryMutex);swaps.erase(std::remove(swaps.begin(),swaps.end(),this),swaps.end());if(swaps.empty())restoreRtvHooks();}delete this;}return count;}
  bool feed(const ffxDispatchDescUpscale& in,UINT flags){
   auto begin=FrameGenerationBridge::Timing::enabled()?FrameGenerationBridge::Timing::now():0;
@@ -147,8 +277,34 @@ public:
   // reset. Recreate the FG/RIFE context for either direction of a named profile
   // change. Previously only an increase reset it, so Quality -> Performance
   // entered permanent split recovery while Performance -> Quality worked.
+#ifdef WF_FG401_GAME
+  bool sizeChanged=false;
+  if(test401){
+   sizeChanged=in.renderSize.width!=actualWidth || in.renderSize.height!=actualHeight;
+   actualWidth=in.renderSize.width;actualHeight=in.renderSize.height;
+   if(!amdQueueCapture || !wfGame401::compatible(desc,in,mapped)){disable();return false;}
+#ifdef WF_FG401_CUBE_TIMING
+   if(!wfGame401::bench::feed(queue)){disable();return false;}
+#endif
+   if(fg.context&&(mapped!=contextFlags || actualWidth>fg.maxRenderW || actualHeight>fg.maxRenderH)){
+    disable();return false;
+   }
+   if((sizeChanged||in.reset) && fg.context){
+    fg.drain();
+    startup401.retire();
+   }
+  }else
+#endif
   if(fg.context&&(mapped!=contextFlags||in.renderSize.width!=fg.maxRenderW||in.renderSize.height!=fg.maxRenderH))resetContext(true);
-  if(!fg.context){ffxCreateContextDescFrameGeneration options{};options.displaySize={desc.Width,desc.Height};options.maxRenderSize=in.renderSize;options.backBufferFormat=ffxApiGetSurfaceFormatDX12(desc.Format);options.flags=mapped;fg.init(device,options,L"amd_fidelityfx_framegeneration_dx12.dll",true);contextFlags=mapped;
+  if(!fg.context){ffxCreateContextDescFrameGeneration options{};options.displaySize={desc.Width,desc.Height};options.maxRenderSize=in.renderSize;options.backBufferFormat=ffxApiGetSurfaceFormatDX12(desc.Format);options.flags=mapped;
+#ifdef WF_FG401_GAME
+   if(test401){
+    if(!startup401.activate(fg,mapped))return false;
+   }
+   else
+#endif
+   fg.init(device,options,L"amd_fidelityfx_framegeneration_dx12.dll",true);
+   contextFlags=mapped;
    if(rifeRequested()){if(!rife)rife=std::make_unique<rife_d3d12::FrameGeneration>(device);fg.setGenerationOverride(&Swap::generateWithHudless,this);}
    if(metalFxRequested()){
     const auto depth=static_cast<ID3D12Resource*>(in.depth.resource)->GetDesc();
@@ -164,6 +320,9 @@ public:
             (unsigned long long)motion.Width,motion.Height);
     if(compatible){metalFx=std::make_unique<metalfx_d3d12::FrameGeneration>(device);fg.setGenerationOverride(&Swap::generateWithHudless,this);}
    }
+#ifdef WF_FG401_GAME
+   if(!test401)
+#endif
    fprintf(stderr,"FG_GAME_CONTEXT output=%ux%u render=%ux%u flags=%u provider=3.1.6 generation=%s input=legacy_no_world_camera\n",desc.Width,desc.Height,in.renderSize.width,in.renderSize.height,mapped,metalFx?"metalfx":rife?"rife":"amd");}
   if(metalFx){
    metalFx->setGeometry(in.depth,in.motionVectors,in.frameTimeDelta);
@@ -172,6 +331,10 @@ public:
   }
   ffxDispatchDescFrameGenerationPrepareV2 input{};
   input.commandList=in.commandList;input.renderSize=in.renderSize;input.jitterOffset=in.jitterOffset;input.motionVectorScale=in.motionVectorScale;input.frameTimeDelta=in.frameTimeDelta;input.reset=in.reset;input.cameraNear=in.cameraNear;input.cameraFar=in.cameraFar;input.cameraFovAngleVertical=in.cameraFovAngleVertical;input.viewSpaceToMetersFactor=in.viewSpaceToMetersFactor;input.depth=in.depth;input.motionVectors=in.motionVectors;
+#ifdef WF_FG401_GAME
+  if(test401&&sizeChanged)input.reset=true;
+  if(test401)wfCamera401::handoff(queue,fg.frames,input);
+#endif
   capturedFrameID.store(UINT64_MAX,std::memory_order_release);capturedScene.store(nullptr,std::memory_order_release);
   // The AMD legacy callback also needs the scene-only backbuffer. Without
   // HUDLessColor it interpolates the finished UI along with the 3D scene.
@@ -181,8 +344,18 @@ public:
    if(!captureRequested()){fprintf(stderr,"FG_GAME_FALLBACK reason=hudless_capture_disabled\n");return false;}
    holdPending(input);
   }else{
-   fg.prepareLegacy(input,true);
+   prepareGame(input,true);
    prepared=true;
+  }
+  if(wfHudTrace::installed.load(std::memory_order_acquire)){
+   SIZE_T handles[16]{};
+   size_t count=0;
+   Microsoft::WRL::ComPtr<ID3D12Resource> backbuffer;
+   if(SUCCEEDED(inner->GetBuffer(inner->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&backbuffer))))
+    for(const auto& binding:backbufferRtvs)if(binding.resource==backbuffer.Get()&&count<std::size(handles))
+     handles[count++]=binding.handle;
+   wfHudTrace::handoff(this,queue,in.commandList,backbuffer.Get(),desc.Width,desc.Height,handles,count,
+                       static_cast<ID3D12Resource*>(in.depth.resource),static_cast<ID3D12Resource*>(in.motionVectors.resource));
   }
   return true;
  }
@@ -191,8 +364,38 @@ public:
   std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;
   if(flags&DXGI_PRESENT_TEST)return params?inner->Present1(interval,flags,params):inner->Present(interval,flags);
   FrameGenerationBridge::TimingScope timing(presentTiming,fg,params?"game_present1":"game_present",begin);
-  try {if(pendingPrepare){if(++missingHudlessReports<=4||missingHudlessReports%120==0)fprintf(stderr,"FG_GAME_FALLBACK reason=missing_hudless_capture count=%u\n",missingHudlessReports);clearPending();}if(!prepared)disable();auto hr=params?inner->Present1(interval,flags,params):fg.presentFrame(interval,flags);prepared=false;timing.error=FAILED(hr);
-   return hr;}catch(const std::exception& e){timing.error=true;fprintf(stderr,"FG_GAME_FATAL present=%s\n",e.what());broken=true;return DXGI_ERROR_DEVICE_RESET;}
+  try {
+   wfHudTrace::endRuntimeFrame(this);
+#ifdef WF_FG401_GAME
+    if(test401)wfCamera401::endFrame(queue);
+#endif
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+   const bool missed=pendingPrepare,captured=prepared&&capturedScene.load(std::memory_order_acquire)!=nullptr;
+#endif
+   if(pendingPrepare){if(++missingHudlessReports<=4||missingHudlessReports%120==0)fprintf(stderr,"FG_GAME_FALLBACK reason=missing_hudless_capture count=%u\n",missingHudlessReports);clearPending();}
+#ifdef WF_FG401_CUBE_TIMING
+   const auto beforePresent=wfGame401::bench::us();
+#endif
+   if(!prepared)disable();auto hr=params?inner->Present1(interval,flags,params):fg.presentFrame(interval,flags);prepared=false;timing.error=FAILED(hr);
+#ifdef WF_FG401_CUBE_TIMING
+   if(test401)wfGame401::log("BENCH_PRESENT mode=%u tid=%lu begin=%llu end=%llu",
+       wfGame401::bench::mode.load(),GetCurrentThreadId(),beforePresent,wfGame401::bench::us());
+#endif
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+   const char* mode=!fg.context?"idle":rife?"rife":metalFx?"metalfx":fg.activeProvider==fg.legacyProvider?"amd316":fg.requireAmd401?"amd401":"other";
+   UINT renderWidth=fg.maxRenderW,renderHeight=fg.maxRenderH;
+#ifdef WF_FG401_GAME
+   if(test401){renderWidth=actualWidth;renderHeight=actualHeight;}
+#endif
+   counters.sample(inner,hr,mode,desc.Width,desc.Height,renderWidth,renderHeight,
+                   fg.generatedCallbacks.load(),fg.callbackFailures.load(),hudlessCaptures,missingHudlessReports);
+   if(wfHudTrace::installed.load(std::memory_order_acquire))wfHudTrace::present(this,missed,captured,hr,fg.generatedCallbacks.load(),fg.callbackFailures.load());
+#endif
+   return hr;}catch(const std::exception& e){
+#ifdef WF_FG401_GAME
+    if(test401)wfGame401::log("ERROR present=%s",e.what());
+#endif
+    timing.error=true;fprintf(stderr,"FG_GAME_FATAL present=%s\n",e.what());broken=true;return DXGI_ERROR_DEVICE_RESET;}
  }
  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT data_size, const void *data) override {return inner->SetPrivateData(guid, data_size, data);}
  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *object) override {return inner->SetPrivateDataInterface(guid, object);}
@@ -204,7 +407,11 @@ public:
  HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fullscreen, IDXGIOutput *target) override {return inner->SetFullscreenState(fullscreen, target);}
  HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL *fullscreen, IDXGIOutput **target) override {return inner->GetFullscreenState(fullscreen, target);}
  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *desc) override {return inner->GetDesc(desc);}
- HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;try{resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers(buffer_count, width, height, format, flags);if(SUCCEEDED(hr)){inner->GetDesc1(&desc);fg.W=desc.Width;fg.H=desc.Height;}return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
+ HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;try{
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+  if(wfHudTrace::edgeActive())wfHudTrace::invalidate(this);
+#endif
+  resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers(buffer_count, width, height, format, flags);if(SUCCEEDED(hr)){inner->GetDesc1(&desc);fg.W=desc.Width;fg.H=desc.Height;}return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
  HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *target_mode_desc) override {DXGI_MODE_DESC modeFixed{};const DXGI_MODE_DESC* modeUse=target_mode_desc;if(target_mode_desc&&target_mode_desc->RefreshRate.Numerator&&target_mode_desc->RefreshRate.Numerator<=30u*target_mode_desc->RefreshRate.Denominator){modeFixed=*target_mode_desc;modeFixed.RefreshRate.Numerator=0;modeFixed.RefreshRate.Denominator=0;modeUse=&modeFixed;fprintf(stderr,"FG_REFRESH_CLAMP from=%u/%u to=auto (ResizeTarget)\n",target_mode_desc->RefreshRate.Numerator,target_mode_desc->RefreshRate.Denominator);}return inner->ResizeTarget(modeUse);}
  HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **output) override {return inner->GetContainingOutput(output);}
  HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) override {return inner->GetFrameStatistics(stats);}
@@ -230,13 +437,20 @@ public:
  UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override {return inner->GetCurrentBackBufferIndex();}
  HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE colour_space, UINT *colour_space_support) override {return inner->CheckColorSpaceSupport(colour_space, colour_space_support);}
  HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE colour_space) override {std::lock_guard<std::recursive_mutex> l(mutex);try{disable();auto hr=inner->SetColorSpace1(colour_space);if(SUCCEEDED(hr))colorSpace=colour_space;return hr;}catch(...){return DXGI_ERROR_DEVICE_RESET;}}
- HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT *node_mask, IUnknown *const *present_queue) override {std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;try{resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers1(buffer_count, width, height, format, flags, node_mask, present_queue);if(SUCCEEDED(hr)){inner->GetDesc1(&desc);fg.W=desc.Width;fg.H=desc.Height;}return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
+ HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT *node_mask, IUnknown *const *present_queue) override {std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;try{
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+  if(wfHudTrace::edgeActive())wfHudTrace::invalidate(this);
+#endif
+  resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers1(buffer_count, width, height, format, flags, node_mask, present_queue);if(SUCCEEDED(hr)){inner->GetDesc1(&desc);fg.W=desc.Width;fg.H=desc.Height;}return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
  HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata) override {return inner->SetHDRMetaData(type, size, metadata);}
 };
 // The swapchain has been created before the game builds its RTVs. Observe
 // CreateRenderTargetView then, rather than guessing a resource from viewport
 // size or a later transition barrier. The hook is removed with the last swap.
 static void STDMETHODCALLTYPE observeCreateRtv(ID3D12Device* device,ID3D12Resource* resource,const D3D12_RENDER_TARGET_VIEW_DESC* desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
+#ifdef WF_FG401_GAME
+    wfCamera401::rtv(device,resource,handle);
+#endif
  CreateRtv original=nullptr;
  {std::lock_guard<std::mutex> l(rtvHookMutex);void** table=*reinterpret_cast<void***>(device);for(const auto& h:rtvHooks)if(h.table==table){original=h.original;break;}}
  if(!original)return;
@@ -293,12 +507,62 @@ static bool createSwap(IDXGIFactory* factory,IUnknown* device,HWND hwnd,const DX
    FrameGenerationBridge::need(absolute,"FG original absolute path");
    dll.assign(originalFg,originalFgLength);
   }
+#ifdef WF_FG401_GAME
+  if(obj->test401){
+   wfGame401::log("SWAP width=%u height=%u format=%u boundary=%u",desc->Width,desc->Height,UINT(desc->Format),unsigned(obj->amdQueueCapture));
+   if(!obj->amdQueueCapture||desc->Width!=3440||desc->Height!=1440||!originalFgLength)return false;
+  }
+#endif
   obj->fg.openModule(dll.c_str());obj->fg.W=desc->Width;obj->fg.H=desc->Height;
   auto copy=*desc;obj->inner=obj->fg.makeSwap(hwnd,factory,obj->queue,&copy);
+#ifdef WF_FG_DIAGNOSTIC_CAPTURE
+  // Compare the SDK's default pacing with a half-interval target. The
+  // swapchain provider version can differ from the FG provider version.
+  if(obj->amdQueueCapture) {
+   ffxQueryGetProviderVersion version{};
+   version.header.type=FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+   auto providerRc=obj->fg.query(&obj->fg.swapContext,&version.header);
+   fprintf(stderr,"FG_PACING_SWAPCHAIN query=%u version=%s\n",unsigned(providerRc),
+           (providerRc==0&&version.versionName)?version.versionName:"unknown");
+   char mode[16]{};
+   DWORD length=GetEnvironmentVariableA("METAL_FG_AMD_PACING",mode,sizeof(mode));
+   if(length==4 && !strcmp(mode,"even")) {
+    FfxApiSwapchainFramePacingTuning tuning{0.f,0.f,false,2,false};
+    ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 kv{};
+    kv.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
+    kv.key=FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+    kv.ptr=&tuning;
+    const auto rc=obj->fg.configure(&obj->fg.swapContext,&kv.header);
+    fprintf(stderr,"FG_PACING mode=even rc=%u\n",unsigned(rc));
+   }else std::fputs("FG_PACING mode=default\n",stderr);
+  }
+#endif
+  if(rifeRequested()||obj->amdQueueCapture){
+   FrameGenerationBridge::need(wfRifeQueue::ensure(obj->queue),"FG shared queue observer");
+   wfHudTrace::install(obj->device);
+  }
+#ifdef WF_FG401_GAME
+  if(obj->test401){
+   wfGame401::diagnostics();
+   wfCamera401::install(obj->device,obj->queue,wfGame401::log);
+   obj->startup401.begin<SdkScope>(obj->fg,obj->device,*desc);
+#ifdef WF_FG401_CUBE_TIMING
+   // Keep compiler work out of the first upscaler-only measurement.
+   obj->startup401.finish();
+#endif
+  }
+#endif
   {std::lock_guard<std::mutex> l(registryMutex);swaps.push_back(obj.get());}
   fprintf(stderr,"FG_RTV_TRACKER installed=%u\n",unsigned(installRtvHook(obj->device)));
+#ifdef WF_FG401_GAME
+  if(obj->test401)wfGame401::log("SWAP_READY sdk=1 queue=1");
+#endif
   *result=static_cast<IDXGISwapChain1*>(obj.release());status=S_OK;fprintf(stderr,"FG_GAME_SWAPCHAIN attached=1 output=%ux%u\n",desc->Width,desc->Height);return true;
- }catch(const std::exception& e){if(queue)queue->Release();fprintf(stderr,"FG_GAME_FALLBACK create=%s\n",e.what());status=E_FAIL;return false;}
+ }catch(const std::exception& e){if(queue)queue->Release();
+#ifdef WF_FG401_GAME
+  wfGame401::log("ERROR swap=%s",e.what());
+#endif
+  fprintf(stderr,"FG_GAME_FALLBACK create=%s\n",e.what());status=E_FAIL;return false;}
 }
 class Factory final:public IDXGIFactory7 {
  std::atomic<ULONG> refs{1};IDXGIFactory* inner;
@@ -361,16 +625,45 @@ static void wrapFactory(REFIID iid,void** value){
  try {auto wrapper=new Factory(base);void* result=nullptr;HRESULT hr=wrapper->QueryInterface(iid,&result);wrapper->Release();if(SUCCEEDED(hr)){original->Release();*value=result;}}catch(...){base->Release();}
 }
 }
+static const char* wfRifeQueue::captureQueueBoundary(ID3D12CommandQueue* queue,const wfHudTrace::EdgePlan& plan){
+ Microsoft::WRL::ComPtr<wfGameFg::Swap> swap;
+ {
+  std::unique_lock<std::mutex> registry(wfGameFg::registryMutex,std::try_to_lock);
+  if(!registry)return "swap_registry_busy";
+  for(auto* candidate:wfGameFg::swaps)if(candidate==plan.owner&&candidate->queue==queue&&candidate->tryAddRef()){
+   swap.Attach(candidate);
+   break;
+  }
+ }
+ if(!swap)return "swap_not_found";
+ std::unique_lock<std::recursive_mutex> lock(swap->mutex,std::try_to_lock);
+ if(!lock)return "swap_busy";
+ if(!wfHudTrace::current(plan))return "frame_changed";
+ return swap->captureAtQueueBoundary(plan);
+}
+extern "C" __declspec(dllexport) BOOL WINAPI WfFgBindRifeQueueObserver(ID3D12CommandQueue* queue,
+    wfRifeQueue::Split::Execute observer,wfRifeQueue::Split::Execute* downstream){
+ try{return wfRifeQueue::bindUpscale(queue,observer,downstream)?TRUE:FALSE;}
+ catch(const std::exception& e){fprintf(stderr,"FG_QUEUE_OBSERVER bind_error=%s\n",e.what());return FALSE;}
+}
 extern "C" __declspec(dllexport) unsigned WINAPI WfFgPrepareUpscale(const ffxDispatchDescUpscale* input,UINT createFlags){
  if(!input)return 0;
  try {ID3D12Device* device=nullptr;auto list=static_cast<ID3D12GraphicsCommandList*>(input->commandList);if(!list||FAILED(list->GetDevice(IID_PPV_ARGS(&device))))return 0;
   std::lock_guard<std::mutex> lock(wfGameFg::registryMutex);wfGameFg::Swap* selected=nullptr;unsigned matches=0;
   for(auto swap:wfGameFg::swaps){std::lock_guard<std::recursive_mutex> l(swap->mutex);if(swap->device==device&&(!input->upscaleSize.width||input->upscaleSize.width==swap->desc.Width)&&(!input->upscaleSize.height||input->upscaleSize.height==swap->desc.Height)){selected=swap;++matches;}}
   device->Release();if(matches!=1)return 0;return selected->feed(*input,createFlags)?1:0;
- }catch(const std::exception& e){fprintf(stderr,"FG_GAME_FATAL prepare=%s\n",e.what());return 2;}
+ }catch(const std::exception& e){
+#ifdef WF_FG401_GAME
+  if(wfGame401::requested())wfGame401::log("ERROR feed=%s",e.what());
+#endif
+  fprintf(stderr,"FG_GAME_FATAL prepare=%s\n",e.what());return 2;}
 }
 extern "C" __declspec(dllexport) unsigned WINAPI WfFgProbeDrain(){
- try{std::lock_guard<std::mutex> lock(wfGameFg::registryMutex);unsigned total=0;for(auto s:wfGameFg::swaps){std::lock_guard<std::recursive_mutex> l(s->mutex);s->fg.drain();total+=s->fg.generatedCallbacks.load();}return total;}catch(...){return 0;}
+ try{std::lock_guard<std::mutex> lock(wfGameFg::registryMutex);unsigned total=0;for(auto s:wfGameFg::swaps){std::lock_guard<std::recursive_mutex> l(s->mutex);s->fg.drain();
+#if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
+ s->startup401.retire();
+#endif
+ total+=s->fg.generatedCallbacks.load();}return total;}catch(...){return 0;}
 }
 
 extern "C" __declspec(dllexport) unsigned WINAPI WfFgProbeGenerated(){
@@ -396,17 +689,43 @@ extern "C" __declspec(dllexport) unsigned WINAPI WfFgCaptureBeforeUiBoundary(
  try{std::lock_guard<std::mutex> lock(wfGameFg::registryMutex);for(auto s:wfGameFg::swaps)if(s->captureBeforeUi(list,color,state,"first_partial_ui"))return 1;}catch(const std::exception& e){fprintf(stderr,"FG_HUDLESS_CAPTURE_ERROR reason=%s\n",e.what());}
  return 0;
 }
-extern "C" __declspec(dllexport) unsigned WINAPI WfFgCaptureBeforeUiRtv(
-    ID3D12GraphicsCommandList* list,ID3D12Device* device,D3D12_CPU_DESCRIPTOR_HANDLE handle){
+static unsigned captureBeforeUiRtv(ID3D12GraphicsCommandList* list,ID3D12Device* device,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE handle,const char* boundary){
  if(!list||!device||!handle.ptr)return 0;
  try{std::lock_guard<std::mutex> l(wfGameFg::registryMutex);for(auto s:wfGameFg::swaps)if(s->device==device){
   std::lock_guard<std::recursive_mutex> sl(s->mutex);
   auto* color=s->resourceForRtv(handle);
-  if(color&&s->captureBeforeUi(list,color,D3D12_RESOURCE_STATE_RENDER_TARGET,"first_ui_rtv"))return 1;
+  if(color&&s->captureBeforeUi(list,color,D3D12_RESOURCE_STATE_RENDER_TARGET,boundary))return 1;
  }}catch(const std::exception& e){fprintf(stderr,"FG_HUDLESS_CAPTURE_ERROR reason=%s\n",e.what());}
  return 0;
 }
+extern "C" __declspec(dllexport) unsigned WINAPI WfFgCaptureBeforeUiRtv(
+    ID3D12GraphicsCommandList* list,ID3D12Device* device,D3D12_CPU_DESCRIPTOR_HANDLE handle){
+ return captureBeforeUiRtv(list,device,handle,"first_ui_rtv");
+}
+extern "C" __declspec(dllexport) void WINAPI WfFgTraceContinuation(
+    ID3D12GraphicsCommandList* head,ID3D12GraphicsCommandList* tail){
+ if(head&&tail)wfHudTrace::continuation(head,tail);
+}
+extern "C" __declspec(dllexport) void WINAPI WfFgHudTailSubmitted(
+    ID3D12CommandQueue* queue,ID3D12GraphicsCommandList* head,ID3D12GraphicsCommandList* tail){
+ if(queue&&head&&tail)wfHudTrace::submittedTail(queue,head,tail);
+}
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
+extern "C" __declspec(dllexport) unsigned WINAPI WfFgProbeCaptureBeforeHud(
+    ID3D12GraphicsCommandList* list,ID3D12Device* device,D3D12_CPU_DESCRIPTOR_HANDLE handle){
+ return captureBeforeUiRtv(list,device,handle,"probe_supplied_boundary");
+}
+extern "C" __declspec(dllexport) BOOL WINAPI WfFgProbeHudlessCounts(ID3D12Device* device,unsigned* captures,unsigned* missed){
+ if(!device||!captures||!missed)return FALSE;
+ std::lock_guard<std::mutex> l(wfGameFg::registryMutex);
+ for(auto s:wfGameFg::swaps)if(s->device==device){
+  std::lock_guard<std::recursive_mutex> sl(s->mutex);
+  *captures=s->hudlessCaptures;*missed=s->missingHudlessReports;
+  return TRUE;
+ }
+ return FALSE;
+}
 extern "C" __declspec(dllexport) ID3D12Resource* WINAPI WfFgProbeHudless(ID3D12Device* device){
  if(!device)return nullptr;
  std::lock_guard<std::mutex> l(wfGameFg::registryMutex);

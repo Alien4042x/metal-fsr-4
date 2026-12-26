@@ -1,0 +1,260 @@
+#pragma once
+// The benchmark and the opt-in game build share the same single-flight worker.
+namespace wfGame401::bench {
+#ifdef WF_FG401_CUBE_TIMING
+enum Mode : unsigned { Off, Standard, Exact };
+inline std::atomic<unsigned> mode{Off};
+inline std::atomic<ID3D12CommandQueue*> gameQueue{nullptr};
+inline unsigned long long us(Clock::time_point t=Clock::now()){
+    return std::chrono::duration_cast<std::chrono::microseconds>(t.time_since_epoch()).count();
+}
+inline bool useCompute(){
+    char s[2]{};
+    return GetEnvironmentVariableA("WF_CUBE_SDK_ASYNC",s,2)==1&&s[0]=='1';
+}
+inline unsigned snapshotAt(){
+    static const unsigned first=[]{
+        char s[8]{};
+        const auto n=GetEnvironmentVariableA("WF_CUBE_SNAPSHOT_AT",s,sizeof(s));
+        if(!n)return 0u;
+        need(n<sizeof(s)&&std::strspn(s,"0123456789")==n,"invalid cube snapshot ID");
+        return unsigned(std::strtoul(s,nullptr,10));
+    }();
+    return first;
+}
+inline bool feed(ID3D12CommandQueue* queue){
+    char value[12]{};
+    const auto len=GetEnvironmentVariableA("WF_CUBE_BLOCK",value,sizeof(value));
+    need(len&&len<sizeof(value),"missing cube timing block");
+    const unsigned selected=!strcmp(value,"off")?Off:!strcmp(value,"standard")?Standard:Exact;
+    need(selected!=Exact||!strcmp(value,"exact"),"unknown cube timing block");
+    gameQueue.store(queue);
+    mode.store(selected);
+    return selected!=Off;
+}
+inline void report(unsigned sequence,unsigned long long frame,ID3D12CommandQueue* q,UINT lists,
+                   const TailTrial::Frame& f,Clock::time_point entered,Clock::time_point started,
+                   Clock::time_point submitted,Clock::time_point drained,Clock::time_point finished){
+    auto ms=[](auto a,auto b){return elapsed(a,b)*1000.;};
+    log("SPLIT seq=%u id=%llu mode=%u tid=%lu same=%u type=%u lists=%u begin=%llu end=%llu "
+        "prior=%.6f head=%.6f metal1=%.6f mid=%.6f metal2=%.6f tail=%.6f drain=%.6f fence=%.6f "
+        "gpu1=%.6f gpu2=%.6f total=%.6f",
+        sequence,frame,mode.load(),GetCurrentThreadId(),unsigned(q==gameQueue.load()),
+        unsigned(q->GetDesc().Type),lists,us(entered),us(finished),
+        ms(entered,started),f.headMs,f.stage[0].total,f.middleMs,f.stage[1].total,
+        ms(f.boundary,submitted),ms(submitted,drained),ms(drained,finished),
+        f.stage[0].gpu,f.stage[1].gpu,ms(entered,finished));
+}
+inline bool pipeline(){
+    if(mode.load()!=Exact)return false;
+    static const bool result=[]{
+        char s[2]{};
+        if(GetEnvironmentVariableA("WF_CUBE_PIPELINE",s,2)!=1||s[0]!='1')return false;
+        wchar_t exe[4096]{};
+        const auto n=GetModuleFileNameW(nullptr,exe,4096);
+        const auto* name=n&&n<4096?std::wcsrchr(exe,L'\\'):nullptr;
+        need(name&&!_wcsicmp(name+1,L"profile-cube.exe"),"test executable required");
+        return true;
+    }();
+    return result;
+}
+#else
+inline bool pipeline(){return asyncSelected();}
+#endif
+// Exactly one outstanding job. Post
+// every dependency before returning to the AMD swapchain. In particular its
+// interpolation completion signal MUST follow the physical tail on the queue.
+class Worker {
+#ifdef WF_FG401_QUEUE_STAMPS
+    QueueStamps stamps;
+#endif
+    using Fence=Microsoft::WRL::ComPtr<ID3D12Fence>;
+    Fence cpu,mid;
+    HANDLE begin=nullptr,finished=nullptr,event=nullptr;
+    std::thread thread;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> poisoned{false};
+    std::mutex lifecycle;
+    UINT64 epoch=0;
+    bool serial=false;
+    bool busy=false;
+    TailTrial* owner=nullptr;
+    uint64_t frame=0;
+    Clock::time_point entered{},posted{};
+    void fail(const char* why) noexcept {
+        // A partially submitted frame must never be resubmitted. Unblock
+        // any waits left on the queue, retain the split and reject more FG.
+        poisoned.store(true,std::memory_order_release);
+        const auto hr=cpu&&epoch ? cpu->Signal(epoch*2) : S_FALSE;
+        log("ERROR async_worker=%s unblock=%08lx",why,static_cast<unsigned long>(hr));
+    }
+    void wait(ID3D12Fence* fence,UINT64 value,const char* why){
+        if(fence->GetCompletedValue()==value)return;
+        check(fence->SetEventOnCompletion(value,event),why);
+        need(WaitForSingleObject(event,5000)==WAIT_OBJECT_0&&fence->GetCompletedValue()==value,why);
+    }
+    void process(){
+        auto& t=*owner;
+        auto& s=*t.split;
+        auto& f=t.frames[t.current];
+        const auto started=Clock::now();
+        wait(s.fence,1,"head event");
+        f.headMs=elapsed(started,Clock::now())*1000;
+        t.native(true);
+        const auto middle=Clock::now();
+        check(cpu->Signal(epoch*2-1),"early Metal complete");
+        wait(mid.Get(),epoch,"middle event");
+        f.middleMs=elapsed(middle,Clock::now())*1000;
+        t.native(false);
+        InterlockedIncrement(&s.nativeCalls);
+        f.boundary=Clock::now();
+        check(cpu->Signal(epoch*2),"late Metal complete");
+#ifdef WF_FG401_CUBE_TIMING
+        const auto signaled=Clock::now();
+#endif
+        wait(s.fence,2,"tail event");
+        s.completion();
+        const auto end=Clock::now();
+        need(s.completed&&s.fence->GetCompletedValue()==2&&f.dispatched==182&&
+             f.stage[0].gpu>0&&f.stage[1].gpu>0,"worker completion");
+        f.wall=elapsed(entered,end)*1000;
+#ifdef WF_FG401_QUEUE_STAMPS
+        stamps.report(t.sequence+1);
+#endif
+#ifdef WF_FG401_CUBE_TIMING
+        report(t.sequence+1,frame,s.queue,1,f,entered,started,signaled,signaled,end);
+        log("WORKER seq=%u posted=%llu first=%llu second=%llu",t.sequence+1,us(posted),us(middle),us(signaled));
+#else
+        const auto seq=t.sequence+1;
+        if(seq<=5||seq%60==0){
+            log("ASYNC_DONE sequence=%u type=%u tid=%lu head_ms=%.4f middle_ms=%.4f tail_ms=%.4f",
+                seq,unsigned(s.queue->GetDesc().Type),GetCurrentThreadId(),f.headMs,f.middleMs,elapsed(f.boundary,end)*1000);
+            log("DONE sequence=%u frame=%llu metal=%u dx12=%u shared=1 gpu_ms=%.4f wall_ms=%.4f",
+                seq,static_cast<unsigned long long>(frame),f.dispatched,f.trace.executed-5,f.native,f.wall);
+        }
+#endif
+    }
+    void run() noexcept {
+        try {
+            for(;;){
+                need(WaitForSingleObject(begin,INFINITE)==WAIT_OBJECT_0,"worker wake");
+                if(stop.load())return;
+                process();
+                need(SetEvent(finished),"worker finished");
+            }
+        }catch(const std::exception& e){fail(e.what());SetEvent(finished);}
+        catch(...){fail("unexpected failure");SetEvent(finished);}
+    }
+    void initialize(TailTrial& t){
+        check(t.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(cpu.GetAddressOf())),"CPU gate");
+        check(t.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(mid.GetAddressOf())),"middle gate");
+        try {
+            begin=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            finished=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            need(begin&&finished&&event,"worker events");
+            thread=std::thread([this]{run();});
+        }catch(...){
+            closeEvents();
+            throw;
+        }
+    }
+    void closeEvents(){
+        for(auto handle:{begin,finished,event})if(handle)CloseHandle(handle);
+        begin=finished=event=nullptr;
+    }
+public:
+    bool failed()const{return poisoned.load(std::memory_order_acquire);}
+    bool post(TailTrial& t,ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists,uint64_t id){
+        std::lock_guard<std::mutex> lock(lifecycle);
+        auto& s=*t.split;
+        need(!busy&&!failed()&&!stop.load()&&!s.submitted,"worker state");
+        if(serial)return false;
+        // A different SDK batch shape is handled by the original split
+        // implementation, which preserves commands before and after the head.
+        if(n!=1||lists[0]!=s.head||!t.middle||s.hudCapture||!t.mappedRead||
+           t.mappedRead!=t.mappedWrite||!t.dual()){
+            log("ASYNC_FALLBACK reason=batch lists=%u",n);
+            return false;
+        }
+        if(!thread.joinable()){
+            try{initialize(t);}catch(...){
+                log("ASYNC_FALLBACK reason=initialize");
+                serial=true;
+                return false;
+            }
+        }
+        owner=&t;frame=id;entered=Clock::now();
+        auto execute=DllNativeSplit::queueOriginal;
+#ifdef WF_FG401_QUEUE_STAMPS
+        stamps.init(t.device,q);
+        auto mark=[&](unsigned i){stamps.mark(q,execute,i);};
+#else
+        auto mark=[](unsigned){};
+#endif
+        ++epoch;
+        s.queue=q;q->AddRef();s.submitted=true;
+        *reinterpret_cast<void***>(s.head)=s.originalList;
+        DllNativeSplit::current=nullptr;
+        try {
+            mark(0);
+            execute(q,1,lists);
+            mark(1);
+            check(q->Signal(s.fence,1),"post head");
+            check(q->Wait(cpu.Get(),epoch*2-1),"post early gate");
+            ID3D12CommandList* part=t.middle.Get();
+            mark(2);
+            execute(q,1,&part);
+            mark(3);
+            check(q->Signal(mid.Get(),epoch),"post middle");
+            check(q->Wait(cpu.Get(),epoch*2),"post late gate");
+            part=s.tail;
+            mark(4);
+            execute(q,1,&part);
+            mark(5);
+            check(q->Signal(s.fence,2),"post tail");
+            if(s.tailSubmitted)s.tailSubmitted(q,s.head,s.tail);
+            posted=Clock::now();
+            need(SetEvent(begin),"worker start");
+            busy=true;
+        }catch(...){fail("incomplete post");}
+        return true;
+    }
+private:
+    void retire(Triplet& triplet){
+        if(!busy)return;
+#ifdef WF_FG401_CUBE_TIMING
+        const auto start=Clock::now();
+#endif
+        if(WaitForSingleObject(finished,15000)!=WAIT_OBJECT_0){
+            poisoned.store(true);
+            log("ERROR async_worker=retire_timeout");
+            throw std::runtime_error("worker timeout");
+        }
+        busy=false;
+        if(failed())return;
+        auto& t=*owner;
+        triplet.complete(frame);
+        t.split.reset();t.middle.Reset();t.allocator.Reset();
+        ++t.sequence;
+#ifdef WF_FG401_CUBE_TIMING
+        log("REAP seq=%u wait_ms=%.6f",t.sequence,elapsed(start,Clock::now())*1000);
+#endif
+    }
+public:
+    void reap(Triplet& triplet){
+        std::lock_guard<std::mutex> lock(lifecycle);
+        retire(triplet);
+    }
+    void close(Triplet& triplet){
+        std::lock_guard<std::mutex> lock(lifecycle);
+        if(!thread.joinable())return;
+        retire(triplet);
+        stop.store(true);
+        need(SetEvent(begin),"shutdown event");
+        thread.join();
+        closeEvents();
+        if(!failed()){cpu.Reset();mid.Reset();}
+    }
+};
+}

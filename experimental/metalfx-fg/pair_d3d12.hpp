@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <stdexcept>
 #include "pair_abi.h"
+#include "../../src/bridge/hud_texture_dump.hpp"
 
 // Cube-only recording transport. DllNativeSplit synchronizes D3D12 readback,
 // native MetalFX interpolation, and the upload into AMD's FG output texture.

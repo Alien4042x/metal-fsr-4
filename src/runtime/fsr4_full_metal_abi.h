@@ -12,6 +12,9 @@ struct Fsr4FrameParams {
 struct FullMetalArgs {
  uint32_t version,size,op,pending,maxWidth,maxHeight,frame,completed;
  Fsr4FrameParams params;
+ // ABI v1 reserved alignment gap. Native init returns 0xMMmmpp here.
+ // Earlier native libraries leave this field zero.
+ uint32_t modelVersion;
  uint64_t input[4],inputBytes[4],output,outputBytes;
  double gpuMs;
  uint64_t liveBytes;
@@ -19,5 +22,6 @@ struct FullMetalArgs {
  char error[256];
 };
 static_assert(sizeof(Fsr4FrameParams)==100,"shader parameter layout");
+static_assert(offsetof(FullMetalArgs,modelVersion)==132,"native model tag");
 static_assert(offsetof(FullMetalArgs,input)==136,"PE/native pointer alignment");
 static_assert(sizeof(FullMetalArgs)==496,"full frame ABI");

@@ -52,14 +52,12 @@ struct Temporal {
  float readDepth(int2 p){uint v=*(device const uint*)(depth+uint(p.y)*cfg.pitch[1]+uint(p.x)*4);return cfg.format[1]==44?float(v&0xffffffu)/16777215.f:as_type<float>(v);}
  float2 readMotion(int2 p){auto b=motion+uint(p.y)*cfg.pitch[2];if(cfg.format[2]==34){auto v=(device const half*)(b+uint(p.x)*4);return float2(v[0],v[1]);}auto v=(device const float*)(b+uint(p.x)*8);return float2(v[0],v[1]);}
  void writeColor(uint i,float3 v){auto b=(device ushort*)(output+(i/W)*cfg.outputPitch+(i%W)*8);for(uint c=0;c<3;c++)b[c]=ushort(halfRNE(v[c]));b[3]=0x3c00;}
-// Explicit binary16 RNE, already verified against1126 boundary values.
+// MSL float-to-half conversion rounds to nearest even in this precise
+// pipeline. Normalize NaN payloads as in the original integer converter.
 uint halfRNE(float value){
-    uint bits=as_type<uint>(value),sign=(bits>>16)&32768,exponent=(bits>>23)&255,mantissa=bits&8388607;
-    if(exponent==255)return sign|(mantissa?32256:31744);
-    if(exponent>142)return sign|31744;
-    if(exponent<113){if(exponent<102)return sign;mantissa|=8388608;uint shift=126-exponent,base=mantissa>>shift;
-        uint remainder=mantissa&((1u<<shift)-1),halfway=1u<<(shift-1);if(remainder>halfway||(remainder==halfway&&(base&1)))base++;return sign|base;}
-    uint base=((exponent-112)<<10)|(mantissa>>13),remainder=mantissa&8191;if(remainder>4096||(remainder==4096&&(base&1)))base++;return sign|base;
+    uint raw=as_type<uint>(value);
+    if((raw&0x7fffffffu)>0x7f800000u)return ((raw>>16)&0x8000u)|0x7e00u;
+    return uint(as_type<ushort>(half(value)));
 }
 float effectiveExposure(){
     float e=loadExposure();return (e==0?1.f:e)/exposure;
@@ -75,8 +73,28 @@ float4 linearSample(float2 p,bool rec){int2 base=int2(floor(p));float2 f=p-float
 }
 float3 cubicSample(float2 p){float2 base=floor(p),f=p-base;
     float2 w0=f*(-.5f+f*(1.f-.5f*f)),w1=1.f+f*f*(-2.5f+1.5f*f),w2=f*(.5f+f*(2.f-1.5f*f)),w3=f*f*(-.5f+.5f*f),w12=w1+w2;
-    float2 pos[3]={base-1.f,base+w2/w12,base+2.f};float2 weights[3]={w0,w12,w3};float3 sum=0;
-    for(uint y=0;y<3;y++)for(uint x=0;x<3;x++)sum+=linearSample(float2(pos[x].x,pos[y].y),false).xyz*weights[x].x*weights[y].y;return sum;
+    // The two outer taps in each dimension land on integer texels.
+    // Keep the original accumulation order, skipping their zero-weight neighbors.
+    float2 middle=base+w2/w12,lo=floor(middle),frac=middle-lo;
+    int2 last=int2(W-1,H-1);
+    int2 taps[4]={max(int2(base)-1,int2(0)),min(int2(lo),last),
+                  min(int2(lo)+1,last),min(int2(base)+2,last)};
+    float2 weights[3]={w0,w12,w3};
+    float3 sum=0;
+    #pragma unroll
+    for(uint y=0;y<3;y++){
+        #pragma unroll
+        for(uint x=0;x<3;x++){
+            int u=taps[x==2?3:x].x,v=taps[y==2?3:y].y;
+            float ax=x==1?frac.x:0.f,ay=y==1?frac.y:0.f;
+            float3 color=load3(oldHistory,v*W+u)*((1.f-ax)*(1.f-ay));
+            if(x==1)color+=load3(oldHistory,v*W+taps[2].x)*(ax*(1.f-ay));
+            if(y==1)color+=load3(oldHistory,taps[2].y*W+u)*((1.f-ax)*ay);
+            if(x==1&&y==1)color+=load3(oldHistory,taps[2].y*W+taps[2].x)*(ax*ay);
+            sum+=color*weights[x].x*weights[y].y;
+        }
+    }
+    return sum;
 }
 float loadDepth(int2 p){if(any(p<0)||p.x>=int(RW)||p.y>=int(RH))return 0;
     return readDepth(p);
@@ -96,7 +114,16 @@ void prepare(uint i){if(i>=W*H)return;int2 pixel=int2(i%W,i/W);
     if(jittered)velocity-=float2(cx,cy);bool invalid=any(isnan(velocity))||any(isinf(velocity))||any(velocity>1000000.f);
     float3 hist=reset?color:float3(0,0,0);float4 rec=0;uint decision=reset?1:invalid?2:0;
     if(!reset&&!invalid){float2 oldPos=float2(pixel)+velocity*float2(W,H);bool onscreen=all(oldPos>=0)&&oldPos.x<=W-1&&oldPos.y<=H-1;
-        if(onscreen){hist=cubicSample(oldPos);rec=linearSample(oldPos,true);decision=4;}else decision=8;
+        if(onscreen){
+            if(all(oldPos==floor(oldPos))){
+                uint src=uint(oldPos.y)*W+uint(oldPos.x);
+                hist=load3(oldHistory,src);
+                rec=load4(oldRecurrent,src);
+            }else{
+                hist=cubicSample(oldPos);rec=linearSample(oldPos,true);
+            }
+            decision=4;
+        }else decision=8;
         float alpha=.1f*center;hist=alpha*color+(1.f-alpha)*max(hist,0.f);}
     store3(pre,i,hist);
     float3 currentYcc=ycc(color),historyYcc=ycc(hist);float2 delta=currentYcc.yz-historyYcc.yz;uint bits[8];
@@ -115,9 +142,7 @@ void reconstruct(uint i){if(i>=W*H)return;
         float w=dxExp((-.5f/(.47f*.47f))*(d.x*d.x*sx2+2.f*corr*(d.x*d.y)*sxy+d.y*d.y*sy2));sum+=inputColor(at)*w;total+=w;}
     float blend=1.f/(1.f+dxExp(-params[3]));float3 model=sum/total*(1.f-blend)+load3(pre,i)*blend;
     float3 outputColor=clamp((dxExp(8.51788f*model)-1.f)/(150.f*effectiveExposure()),0.f,64000.f);
-    // Make the already-validated RNE contract explicit before the typed store.
-    float3 halfColor;for(uint c=0;c<3;c++)halfColor[c]=fromHalf(halfRNE(outputColor[c]));
-    if(!reserved)writeColor(i,halfColor);
+    if(!reserved)writeColor(i,outputColor);
     store3(history,i,model);
     float4 rec;
     for(uint c=0;c<4;c++)rec[c]=1.f/(1.f+dxExp(-params[4+c]));store4(recurrent,i,rec);
@@ -152,7 +177,7 @@ void sharpen(uint i){if(i>=W*H)return;int2 p=int2(i%W,i/W);
     c=max((dxExp(8.51788f*c)-1.f)/150.f,0.f)/effectiveExposure();
     // Keep finite FP16 storage for HDR peaks, as on the non-RCAS path.
     c=min(c,64000.f);
-    for(uint k=0;k<3;k++)c[k]=fromHalf(halfRNE(c[k]));writeColor(i,c);
+    writeColor(i,c);
 }
 };
 kernel void native_prepare(constant FrameParams& cfg [[buffer(0)]],device const uchar* low [[buffer(1)]],device const uchar* depth [[buffer(2)]],device const uchar* motion [[buffer(3)]],device const uchar* inputExposure [[buffer(4)]],device const float* oldHistory [[buffer(5)]],device const float* oldRecurrent [[buffer(6)]],device ushort* features [[buffer(7)]],device float* pre [[buffer(8)]],device const ushort* network [[buffer(9)]],device float* history [[buffer(10)]],device float* recurrent [[buffer(11)]],device uchar* output [[buffer(12)]],uint i [[thread_position_in_grid]]){

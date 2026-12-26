@@ -20,6 +20,7 @@ class GpuUiCompositor {
     UINT width=0,height=0;
     UINT64 bytes=0;
     unsigned floor=16;
+    bool preserveDarkening=false;
 
     static void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
     static void check(HRESULT value,const char* message){require(SUCCEEDED(value),message);}
@@ -54,6 +55,8 @@ public:
             char* end=nullptr;const unsigned long parsed=std::strtoul(text,&end,10);
             if(end!=text&&*end=='\0'&&parsed<=255)floor=unsigned(parsed);
         }
+        char darkening[2]{};
+        preserveDarkening=GetEnvironmentVariableA("RIFE_UI_PRESERVE_DARKENING",darkening,2)==1&&darkening[0]=='1';
         D3D12_HEAP_PROPERTIES properties{};properties.Type=D3D12_HEAP_TYPE_DEFAULT;
         properties.CreationNodeMask=properties.VisibleNodeMask=1;
         auto generatedDesc=texture;generatedDesc.Flags=D3D12_RESOURCE_FLAG_NONE;
@@ -74,7 +77,7 @@ public:
         parameters[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameters[0].DescriptorTable={2,ranges};parameters[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
         parameters[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[1].Constants={0,0,5};parameters[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+        parameters[1].Constants={0,0,6};parameters[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
         D3D12_ROOT_SIGNATURE_DESC signature{};signature.NumParameters=2;signature.pParameters=parameters;
         ComPtr<ID3DBlob> serialized,errors;
         check(D3D12SerializeRootSignature(&signature,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,&errors),"RIFE GPU UI root serialize");
@@ -84,22 +87,35 @@ public:
             "Texture2D<float4> cleanFrame : register(t1);\n"
             "Texture2D<float4> fullFrame : register(t2);\n"
             "RWByteAddressBuffer outputBytes : register(u0);\n"
-            "cbuffer C : register(b0) { uint width; uint height; uint pitch; uint bgra; uint floorByte; };\n"
+            "cbuffer C : register(b0) { uint width; uint height; uint pitch; uint bgra; uint floorByte; uint darkening; };\n"
             "float3 linearize(float3 v) { float3 base=max((v+0.055)/1.055,0.0); return lerp(v/12.92, pow(base,2.4), step(0.04045,v)); }\n"
+            "float maxChannel(float3 v) { return max(v.x,max(v.y,v.z)); }\n"
             "[numthreads(8,8,1)] void main(uint3 p : SV_DispatchThreadID) {\n"
             " if(p.x>=width||p.y>=height)return;\n"
             " float4 generated=generatedFrame.Load(int3(p.xy,0));\n"
             " float4 clean=cleanFrame.Load(int3(p.xy,0));\n"
             " float4 full=fullFrame.Load(int3(p.xy,0));\n"
-            " float3 byteGap=abs(clean.rgb-full.rgb)*255.0;\n"
+            " float gap=maxChannel(abs(clean.rgb-full.rgb))*255.0;\n"
             " float factor=0.0;\n"
-            " if(any(byteGap>float(floorByte))){\n"
+            " if(gap>float(floorByte)){\n"
             "  float3 a=linearize(clean.rgb),b=linearize(full.rgb);\n"
             "  float3 hi=max(a,b),lo=min(a,b);\n"
             "  float3 component=min(1.0,(1.0-lo/max(hi,1e-8))*10.0);\n"
-            "  factor=max(component.x,max(component.y,component.z));\n"
+            "  factor=maxChannel(component);\n"
             " }\n"
-            " uint4 c=(uint4)round(saturate(lerp(generated,full,factor))*255.0);\n"
+            " float4 composed=lerp(generated,full,factor);\n"
+            // A black translucent overlay attenuates the scene instead of
+            // replacing it. Infer its transmission only when all three
+            // channels support the same ratio within UNORM quantization.
+            " if(darkening!=0 && gap>0.0){\n"
+            "  float3 a=clean.rgb,b=full.rgb;\n"
+            "  float transmission=saturate(dot(a,b)/max(dot(a,a),1e-8));\n"
+            "  float residual=maxChannel(abs(b-a*transmission))*255.0;\n"
+            "  float blackMatch=(1.0-smoothstep(0.75,2.0,residual))*smoothstep(6.0,12.0,maxChannel(a)*255.0);\n"
+            "  float3 darkened=b+(generated.rgb-a)*transmission;\n"
+            "  composed.rgb=lerp(composed.rgb,darkened,blackMatch);\n"
+            " }\n"
+            " uint4 c=(uint4)round(saturate(composed)*255.0);\n"
             " uint packed=bgra!=0 ? (c.z|(c.y<<8)|(c.x<<16)|(c.w<<24)) : (c.x|(c.y<<8)|(c.z<<16)|(c.w<<24));\n"
             " outputBytes.Store(p.y*pitch+p.x*4,packed);\n"
             "}\n";
@@ -115,7 +131,7 @@ public:
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};heapDesc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         heapDesc.NumDescriptors=4;heapDesc.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         check(device->CreateDescriptorHeap(&heapDesc,IID_PPV_ARGS(&heap)),"RIFE GPU UI descriptors");
-        printf("RIFE_GPU_UI_READY output=%ux%u format=%u floor=%u cpu_full_readback=0\n",width,height,unsigned(format),floor);
+        printf("RIFE_GPU_UI_READY output=%ux%u format=%u floor=%u darkening=%u cpu_full_readback=0\n",width,height,unsigned(format),floor,unsigned(preserveDarkening));
     }
     void record(ID3D12GraphicsCommandList* list,ID3D12Resource* upload,
                 ID3D12Resource* clean,D3D12_RESOURCE_STATES cleanState,
@@ -134,8 +150,8 @@ public:
         list->SetComputeRootSignature(root.Get());list->SetPipelineState(pipeline.Get());
         list->SetComputeRootDescriptorTable(0,heap->GetGPUDescriptorHandleForHeapStart());
         const UINT constants[]={width,height,footprint.Footprint.RowPitch,
-                               format==DXGI_FORMAT_B8G8R8A8_UNORM?1u:0u,floor};
-        list->SetComputeRoot32BitConstants(1,5,constants,0);
+                               format==DXGI_FORMAT_B8G8R8A8_UNORM?1u:0u,floor,unsigned(preserveDarkening)};
+        list->SetComputeRoot32BitConstants(1,6,constants,0);
         list->Dispatch((width+7)/8,(height+7)/8,1);
         D3D12_RESOURCE_BARRIER uav{};uav.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;uav.UAV.pResource=composed.Get();
         list->ResourceBarrier(1,&uav);

@@ -7,6 +7,10 @@
 *.so
 *.bin
 *.metallib
+*.metalarc
+*.spv
+*.dxbc
+*.raw
 *.air
 *.lib
 *.a

@@ -7,6 +7,8 @@
 static void check(HRESULT h,const char* message){if(FAILED(h)){fprintf(stderr,"FAIL BRIDGE_HRESULT reason=%s hr=0x%08lx\n",message,static_cast<unsigned long>(h));fflush(stderr);throw std::runtime_error(message);}}
 static void need(bool v,const char* message){if(!v)throw std::runtime_error(message);}
 #include "dll_native_split.hpp"
+#include "fg_queue_mode.hpp"
+#include "fsr4_ffx_status.hpp"
 #if defined(FSR4_PROVIDER_INLINE_HELPER)
 // WineForge-Internal: fsr4/provider-owned-native-helper-v1.
 // The FidelityFX provider PE owns the native entry; no D3D12 preload is needed.
@@ -15,6 +17,7 @@ extern "C" int WINAPI LabFullFrame(const wchar_t*, FullMetalArgs*);
 class DllNativeTransport {
  inline static std::mutex ownerMutex;
  inline static DllNativeTransport* owner=nullptr;
+ inline static bool sharedQueueObserver=false;
  UINT maxW,maxH;bool initialized=false;
  ID3D12Device* d;HMODULE module=nullptr;
  using Call=int(WINAPI*)(const wchar_t*,FullMetalArgs*);Call call=nullptr;
@@ -34,10 +37,26 @@ class DllNativeTransport {
  static void barrier(ID3D12GraphicsCommandList* list,ID3D12Resource* r,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b){D3D12_RESOURCE_BARRIER x{};x.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;x.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,a,b};list->ResourceBarrier(1,&x);}
  void installQueueObserver(){
   ID3D12CommandQueue* probe=nullptr;D3D12_COMMAND_QUEUE_DESC desc{};check(d->CreateCommandQueue(&desc,IID_PPV_ARGS(&probe)),"queue rendezvous");
+  auto release=[](ID3D12CommandQueue* queue){queue->Release();};
+  std::unique_ptr<ID3D12CommandQueue,decltype(release)> probeOwner(probe,release);
+  wchar_t mode[5]{};
+  const bool rifeMode=GetEnvironmentVariableW(L"METAL_FSR4_FG",mode,5)==4&&wcscmp(mode,L"rife")==0;
+  if(sharedQueueObserver||rifeMode||wfFgQueueMode::amdBoundaryRequested()){
+   auto dxgi=GetModuleHandleW(L"dxgi.dll");
+   using Bind=BOOL(WINAPI*)(ID3D12CommandQueue*,DllNativeSplit::Execute,DllNativeSplit::Execute*);
+   auto bind=dxgi?reinterpret_cast<Bind>(GetProcAddress(dxgi,"WfFgBindRifeQueueObserver")):nullptr;
+   if(bind){
+    need(bind(probe,&DllNativeSplit::execute,&DllNativeSplit::queueOriginal)!=0,"FSR shared queue observer");
+    sharedQueueObserver=true;
+    puts("FSR_QUEUE_OBSERVER owner=dxgi");
+    return;
+   }
+   need(!sharedQueueObserver,"shared DXGI observer available");
+  }
   queueTable=*reinterpret_cast<void***>(probe);originalExecute=queueTable[10];need(!DllNativeSplit::queueOriginal,"single DLL queue observer");
   DWORD protection;check(VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&protection)?S_OK:E_FAIL,"queue vtable protect");
   DllNativeSplit::queueOriginal=reinterpret_cast<DllNativeSplit::Execute>(originalExecute);queueTable[10]=reinterpret_cast<void*>(&DllNativeSplit::execute);
-  DWORD old;need(VirtualProtect(queueTable+10,sizeof(void*),protection,&old)!=0,"queue vtable restore protection");probe->Release();
+  DWORD old;need(VirtualProtect(queueTable+10,sizeof(void*),protection,&old)!=0,"queue vtable restore protection");
  }
  bool initialize(){
   if(initialized)return true;
@@ -52,10 +71,16 @@ class DllNativeTransport {
   module=LoadLibraryW(helper);need(module!=nullptr,"native bridge DLL");call=reinterpret_cast<Call>(GetProcAddress(module,"LabFullFrame"));need(call!=nullptr,"native entry");
 #endif
   args.version=1;args.size=sizeof(args);args.maxWidth=maxW;args.maxHeight=maxH;
+  args.modelVersion=0;
   int rc=call(path,&args);need(rc==0&&args.completed,"native context init");
-  try{installQueueObserver();}catch(...){args.op=2;call(nullptr,&args);throw;}
+  try{
+   need(wfFsr4MatchesModel(args.modelVersion),"FSR provider/native model mismatch");
+   installQueueObserver();
+  }catch(...){args.op=2;call(nullptr,&args);throw;}
   initialized=true;owner=this;
-  puts("DLL_NATIVE_READY own_transport=1 scene_callback=0 model=4.0.2 lazy=1");
+  const auto tag=args.modelVersion ? args.modelVersion : wfFsr4ModelVersion;
+  printf("DLL_NATIVE_READY own_transport=1 scene_callback=0 model=%u.%u.%u lazy=1 verified=%u\n",
+         tag>>16,(tag>>8)&255u,tag&255u,unsigned(args.modelVersion!=0));
   return true;
  }
 public:
@@ -65,7 +90,7 @@ public:
   if(!initialized){if(module)FreeLibrary(module);return;}
   try{finishPrevious();if(queueTable){DWORD protection,old;need(VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&protection)!=0,"restore queue access");queueTable[10]=originalExecute;need(VirtualProtect(queueTable+10,sizeof(void*),protection,&old)!=0,"restore queue protection");DllNativeSplit::queueOriginal=nullptr;}
    args.op=2;need(call(nullptr,&args)==0&&args.completed,"native close");for(auto r:inputs)if(r)r->Release();if(output)output->Release();if(module)FreeLibrary(module);owner=nullptr;
-   }catch(...){puts("BRIDGE_TRANSPORT_TEARDOWN_DEGRADED reason=exception_during_teardown (was ExitProcess(84); restoring queue hook and unloading helper best-effort)");try{if(queueTable){DWORD p,o;VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&p);queueTable[10]=originalExecute;VirtualProtect(queueTable+10,sizeof(void*),p,&o);}DllNativeSplit::queueOriginal=nullptr;}catch(...){}try{if(call){args.op=2;call(nullptr,&args);}}catch(...){}if(module)FreeLibrary(module);owner=nullptr;}
+   }catch(...){puts("BRIDGE_TRANSPORT_TEARDOWN_DEGRADED reason=exception_during_teardown (was ExitProcess(84); restoring queue hook and unloading helper best-effort)");try{if(queueTable){DWORD p,o;VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&p);queueTable[10]=originalExecute;VirtualProtect(queueTable+10,sizeof(void*),p,&o);DllNativeSplit::queueOriginal=nullptr;}}catch(...){}try{if(call){args.op=2;call(nullptr,&args);}}catch(...){}if(module)FreeLibrary(module);owner=nullptr;}
  }
  bool record(ID3D12GraphicsCommandList* list,const LabNativeFramePacket& packet){
   std::lock_guard<std::mutex> lock(ownerMutex);

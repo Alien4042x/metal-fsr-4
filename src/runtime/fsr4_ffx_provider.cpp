@@ -14,7 +14,7 @@
 #include "../vendor/fsr-sdk-2.3.0/api/include/dx12/ffx_api_dx12.h"
 
 namespace {
-constexpr char versionName[]="4.0.2 WineForge experimental";
+constexpr auto& versionName=wfFsr4VersionName;
 struct Original {
     HMODULE module=nullptr;
     PfnFfxCreateContext create=nullptr;PfnFfxDestroyContext destroy=nullptr;PfnFfxConfigure configure=nullptr;PfnFfxQuery query=nullptr;PfnFfxDispatch dispatch=nullptr;
@@ -33,6 +33,26 @@ struct State {
 std::mutex contextsMutex;
 std::unordered_map<ffxContext,std::shared_ptr<State>> contexts;
 bool environment(const wchar_t* key) {wchar_t value[8]{};return GetEnvironmentVariableW(key,value,8)==1&&value[0]==L'1';}
+std::wstring mappedOriginal(const wchar_t* modulePath) {
+    constexpr wchar_t key[]=L"METAL_FSR4_ORIGINAL_LOADER_MAP";
+    const DWORD size=GetEnvironmentVariableW(key,nullptr,0);
+    if(!size||size>32767)return {};
+    std::wstring entries(size,L'\0');
+    const DWORD length=GetEnvironmentVariableW(key,entries.data(),size);
+    if(!length||length>=size)return {};
+    entries.resize(length);
+    for(size_t begin=0;begin<entries.size();){
+        const auto separator=entries.find(L'|',begin);
+        if(separator==std::wstring::npos)break;
+        const auto next=entries.find(L'|',separator+1);
+        if(CompareStringOrdinal(modulePath,-1,entries.data()+begin,
+                                static_cast<int>(separator-begin),TRUE)==CSTR_EQUAL)
+            return entries.substr(separator+1,next==std::wstring::npos?next:next-separator-1);
+        if(next==std::wstring::npos)break;
+        begin=next+1;
+    }
+    return {};
+}
 bool initialize() {
     std::call_once(initialized,[]{
         HMODULE self=nullptr;
@@ -56,8 +76,8 @@ bool initialize() {
             originalPath[1]==L':'&&(originalPath[2]==L'\\'||originalPath[2]==L'/');
         const bool uncPath=originalLength>=3&&originalPath[0]==L'\\'&&originalPath[1]==L'\\';
         if(originalLength&&!drivePath&&!uncPath){fprintf(stderr,"FSR4_ORIGINAL_LOADER invalid=relative_path\n");return;}
-        const std::wstring name=originalLength?std::wstring(originalPath,originalLength):
-            original.directory+L"wf_original_fidelityfx_loader_dx12.dll";
+        std::wstring name=originalLength?std::wstring(originalPath,originalLength):mappedOriginal(path);
+        if(name.empty())name=original.directory+L"wf_original_fidelityfx_loader_dx12.dll";
         original.module=LoadLibraryExW(name.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if(!original.module||original.module==self)return;
         original.create=reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(original.module,"ffxCreateContext"));

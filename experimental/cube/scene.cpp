@@ -18,6 +18,23 @@
 static UINT W=128,H=96,RW=64,RH=48,ViewW=128,ViewH=96;
 static unsigned MaxFrames=8;static double MaxSeconds=20;
 static bool Visible=false;static std::atomic<bool> stopRequested{false};
+static bool ProfileProbe=false;
+static bool ProfileToggleRife=false;
+enum class HudLayout { rectangles, fullscreen, separateList };
+static HudLayout HudProbe=HudLayout::rectangles;
+static bool HudProbeExplicit=false;
+struct RenderProfile {const char* name;UINT numerator,denominator;};
+static constexpr RenderProfile Balanced{"balanced",10,17}, Quality{"quality",2,3}, Performance{"performance",1,2};
+static constexpr RenderProfile DefaultProfiles[]={Balanced,Quality,Performance,Balanced,Performance,Quality,Balanced};
+static constexpr RenderProfile AllProfiles[]={Balanced,Performance,{"ultraperf",1,3},{"native",1,1},Quality,Balanced};
+static const RenderProfile* Profiles=DefaultProfiles;
+static unsigned FramesPerProfile=6, ProfileCount=sizeof(DefaultProfiles)/sizeof(*DefaultProfiles);
+static bool CheckAllProfiles=false;
+static void selectProfile(unsigned phase){
+ const auto& p=Profiles[phase];
+ const auto scale=[&](UINT size){return (size*p.numerator+p.denominator/2)/p.denominator;};
+ RW=scale(W);RH=scale(H);
+}
 
 
 static void check(HRESULT h,const char* s){if(FAILED(h)){printf("FAIL %s hr=%08lx\n",s,(unsigned long)h);throw std::runtime_error(s);}}
@@ -32,8 +49,15 @@ struct V {float x,y,z,r,g,b;};
 using Clock=std::chrono::steady_clock;
 static double elapsed(Clock::time_point a,Clock::time_point b){return std::chrono::duration<double>(b-a).count();}
 #include "scene_ffx_gamepath_provider.hpp"
+#ifdef WF_CUBE_AMD401
+#include "../fg401/present.hpp"
+#else
 #include "present.hpp"
+#endif
 struct Scene {
+ // Settings also includes current/previous object X and camera X/Z. Initialize
+ // those six translations even in the rotation-only probe so motion is defined.
+ static constexpr UINT sceneConstantCount=14;
  SceneFrameGeneration fg;
  SceneFFX fsr;
  bool externalFg=false;
@@ -47,12 +71,16 @@ struct Scene {
  std::vector<IUnknown*> owned; bool pending=false; HANDLE event=nullptr;
  ID3D12Device* d=nullptr;ID3D12CommandQueue* q=nullptr;ID3D12CommandAllocator* allocator=nullptr;
  ID3D12GraphicsCommandList* list=nullptr;ID3D12Fence* fence=nullptr;UINT64 serial=0;
+ ID3D12CommandAllocator* hudAllocator=nullptr;
+ ID3D12GraphicsCommandList* hudList=nullptr;
  IDXGISwapChain3* swap=nullptr;ID3D12Resource *back[2]={},*clean[2]={},*ui[2]={},*depth=nullptr,*vb=nullptr,*hud=nullptr,*readback=nullptr,*hudlessReadback=nullptr;
  bool hudlessCopied=false;
  bool cleanReadable[2]{},uiReadable[2]{};
  ID3D12Resource *color=nullptr,*motion=nullptr,*upscaled=nullptr;
  ID3D12DescriptorHeap *imageSrv=nullptr;
  ID3D12RootSignature* displayRoot=nullptr;ID3D12PipelineState* displayPSO=nullptr,*displayOffsetPSO=nullptr;
+ ID3D12PipelineState* overlayPSO=nullptr;
+ UINT srvStep=0;
  struct Capture {ID3D12Resource* source;ID3D12Resource* buffer;D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;UINT64 bytes;UINT width,height,channels;const char* name;};
  std::vector<Capture> captures;
  ID3D12DescriptorHeap *rtv=nullptr,*dsv=nullptr;ID3D12RootSignature* root=nullptr;
@@ -79,6 +107,45 @@ struct Scene {
   x.Width=n;x.Height=x.DepthOrArraySize=x.MipLevels=x.SampleDesc.Count=1;x.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
   return resource(heap,x,heap==D3D12_HEAP_TYPE_UPLOAD?D3D12_RESOURCE_STATE_GENERIC_READ:D3D12_RESOURCE_STATE_COPY_DEST);
  }
+ static D3D12_RESOURCE_DESC textureDesc(UINT w,UINT h,DXGI_FORMAT format,D3D12_RESOURCE_FLAGS flags){
+  D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=w;desc.Height=h;
+  desc.DepthOrArraySize=desc.MipLevels=desc.SampleDesc.Count=1;desc.Format=format;desc.Flags=flags;
+  return desc;
+ }
+ ID3D12Resource* colorTexture(UINT w,UINT h,DXGI_FORMAT format,D3D12_RESOURCE_FLAGS flags){
+  return resource(D3D12_HEAP_TYPE_DEFAULT,textureDesc(w,h,format,flags),D3D12_RESOURCE_STATE_RENDER_TARGET);
+ }
+ void createRenderInputs(){
+  const auto desc=textureDesc(RW,RH,DXGI_FORMAT_R24G8_TYPELESS,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+  D3D12_CLEAR_VALUE clear{};clear.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;
+  D3D12_DEPTH_STENCIL_VIEW_DESC view{};view.Format=clear.Format;view.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;
+  auto depthHandle=dsv->GetCPUDescriptorHandleForHeapStart();
+  depth=resource(D3D12_HEAP_TYPE_DEFAULT,desc,D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear);
+  d->CreateDepthStencilView(depth,&view,depthHandle);
+  depthHandle.ptr+=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+  jitterDepth=resource(D3D12_HEAP_TYPE_DEFAULT,desc,D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear);
+  d->CreateDepthStencilView(jitterDepth,&view,depthHandle);
+  color=colorTexture(RW,RH,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  motion=colorTexture(RW,RH,DXGI_FORMAT_R16G16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  auto colorHandle=rtv->GetCPUDescriptorHandleForHeapStart();colorHandle.ptr+=2*rtvStep;
+  d->CreateRenderTargetView(color,nullptr,colorHandle);colorHandle.ptr+=rtvStep;
+  d->CreateRenderTargetView(motion,nullptr,colorHandle);
+ }
+ void drainGeneration(){
+  if(!externalFg){fg.drain();return;}
+  using Drain=unsigned(WINAPI*)();auto module=GetModuleHandleW(L"dxgi.dll");
+  auto drain=module?reinterpret_cast<Drain>(GetProcAddress(module,"WfFgProbeDrain")):nullptr;
+  need(drain!=nullptr,"external FG drain export");drain();
+ }
+ void switchProfile(unsigned phase){
+  need(externalFg&&!pending&&captures.empty(),"profile probe resource lifetime");
+  fsr.close();
+  for(auto* input:{color,motion,depth,jitterDepth}){
+   auto it=std::find(owned.begin(),owned.end(),input);need(it!=owned.end(),"owned render input");
+   owned.erase(it);input->Release();
+  }
+  selectProfile(phase);createRenderInputs();fsr.init(d);
+ }
  void barrier(ID3D12Resource* r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){D3D12_RESOURCE_BARRIER b={};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   b.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};list->ResourceBarrier(1,&b);}
  void finish(){
@@ -86,6 +153,43 @@ struct Scene {
   check(q->Signal(fence,++serial),"signal");check(fence->SetEventOnCompletion(serial,event),"event");
   need(WaitForSingleObject(event,10000)==WAIT_OBJECT_0&&fence->GetCompletedValue()==serial,"GPU completion within 10s");pending=false;
   check(d->GetDeviceRemovedReason(),"device health");submitWaitMs=elapsed(start,Clock::now())*1000;
+ }
+ void paintMenu(D3D12_CPU_DESCRIPTOR_HANDLE target){
+  const LONG left=LONG(W*.73),right=LONG(W*.94);
+  const D3D12_RECT panel={LONG(W*.70),LONG(H*.10),LONG(W*.97),LONG(H*.82)};
+  const float dark[]={.04f,.05f,.08f,1},button[]={.16f,.22f,.32f,1},accent[]={.5f,.8f,1,1};
+  list->ClearRenderTargetView(target,dark,1,&panel);
+  for(int row=0;row<5;++row){
+   const LONG top=LONG(H*(.20+.105*row));
+   const D3D12_RECT box={left,top,right,top+LONG(H*.075)};
+   list->ClearRenderTargetView(target,row==2?accent:button,1,&box);
+  }
+ }
+ void drawOverlay(UINT i,D3D12_CPU_DESCRIPTOR_HANDLE target,const D3D12_VIEWPORT& viewport,const D3D12_RECT& scissor){
+  barrier(ui[i],D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  uiReadable[i]=true;
+  if(HudProbeExplicit){
+   using Capture=unsigned(WINAPI*)(ID3D12GraphicsCommandList*,ID3D12Device*,D3D12_CPU_DESCRIPTOR_HANDLE);
+   auto module=GetModuleHandleW(L"dxgi.dll");
+   auto capture=module?reinterpret_cast<Capture>(GetProcAddress(module,"WfFgProbeCaptureBeforeHud")):nullptr;
+   need(capture&&capture(list,d,target)==1,"explicit HUD boundary on current backbuffer");
+  }
+  list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);
+  list->OMSetRenderTargets(1,&target,FALSE,nullptr);list->SetGraphicsRootSignature(displayRoot);
+  ID3D12DescriptorHeap* heaps[]={imageSrv};list->SetDescriptorHeaps(1,heaps);
+  auto texture=imageSrv->GetGPUDescriptorHandleForHeapStart();texture.ptr+=(1+i)*UINT64(srvStep);
+  list->SetGraphicsRootDescriptorTable(0,texture);list->SetPipelineState(overlayPSO);
+  list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  list->DrawInstanced(3,1,0,0);
+ }
+ void reportHudProbe(unsigned expected=0){
+  using Counters=BOOL(WINAPI*)(ID3D12Device*,unsigned*,unsigned*);
+  auto module=GetModuleHandleW(L"dxgi.dll");
+  auto counters=module?reinterpret_cast<Counters>(GetProcAddress(module,"WfFgProbeHudlessCounts")):nullptr;
+  unsigned captured=0,missed=0;
+  need(counters&&counters(d,&captured,&missed),"HUD capture counters");
+  printf("HUD_BOUNDARY_PROBE_STATS captured=%u missing=%u generated=%u\n",captured,missed,generatedCount());
+  if(expected)need(captured==expected&&!missed&&generatedCount()==expected,"HUD and generation counts");
  }
  void init(HWND window){
   externalFg=GetEnvironmentVariableA("WF_CUBE_EXTERNAL_FG",nullptr,0)>0;
@@ -97,6 +201,11 @@ struct Scene {
   D3D12_COMMAND_QUEUE_DESC qd={};check(d->CreateCommandQueue(&qd,IID_PPV_ARGS(&q)),"queue");keep(q);
   check(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)),"allocator");keep(allocator);
   check(d->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator,nullptr,IID_PPV_ARGS(&list)),"list");keep(list);check(list->Close(),"initial close");
+  if(HudProbe==HudLayout::separateList){
+   check(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&hudAllocator)),"HUD allocator");keep(hudAllocator);
+   check(d->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,hudAllocator,nullptr,IID_PPV_ARGS(&hudList)),"HUD list");
+   keep(hudList);check(hudList->Close(),"initial HUD close");
+  }
   check(d->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"fence");keep(fence);event=CreateEventW(nullptr,FALSE,FALSE,nullptr);need(event!=nullptr,"event allocation");
   DXGI_SWAP_CHAIN_DESC1 sd={};sd.Width=W;sd.Height=H;sd.Format=DXGI_FORMAT_R8G8B8A8_UNORM;sd.SampleDesc.Count=1;
   sd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sd.BufferCount=2;sd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -110,24 +219,26 @@ struct Scene {
   auto handle=rtv->GetCPUDescriptorHandleForHeapStart();for(UINT i=0;i<2;++i){check(swap->GetBuffer(i,IID_PPV_ARGS(&back[i])),"swap buffer");keep(back[i]);d->CreateRenderTargetView(back[i],nullptr,handle);handle.ptr+=rtvStep;}
   if(fg.hudlessTest){for(UINT i=0;i<2;++i){auto desc=back[i]->GetDesc();desc.Flags=D3D12_RESOURCE_FLAG_NONE;clean[i]=resource(D3D12_HEAP_TYPE_DEFAULT,desc,D3D12_RESOURCE_STATE_COPY_DEST);}}
   hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;hd.NumDescriptors=2;check(d->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&dsv)),"DSV heap");keep(dsv);
-  D3D12_RESOURCE_DESC dd={};dd.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;dd.Width=RW;dd.Height=RH;dd.DepthOrArraySize=dd.MipLevels=dd.SampleDesc.Count=1;
-  dd.Format=DXGI_FORMAT_R24G8_TYPELESS;dd.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;D3D12_CLEAR_VALUE cv={};cv.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;cv.DepthStencil.Depth=0;
-  depth=resource(D3D12_HEAP_TYPE_DEFAULT,dd,D3D12_RESOURCE_STATE_DEPTH_WRITE,&cv);D3D12_DEPTH_STENCIL_VIEW_DESC dv={};dv.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;dv.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;
-  d->CreateDepthStencilView(depth,&dv,dsv->GetCPUDescriptorHandleForHeapStart());
-  jitterDepth=resource(D3D12_HEAP_TYPE_DEFAULT,dd,D3D12_RESOURCE_STATE_DEPTH_WRITE,&cv);auto jitterHandle=dsv->GetCPUDescriptorHandleForHeapStart();jitterHandle.ptr+=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);d->CreateDepthStencilView(jitterDepth,&dv,jitterHandle);
-  auto makeTex=[&](UINT w,UINT h,DXGI_FORMAT fmt,D3D12_RESOURCE_FLAGS flags){auto desc=dd;desc.Width=w;desc.Height=h;desc.Format=fmt;desc.Flags=flags;
-   return resource(D3D12_HEAP_TYPE_DEFAULT,desc,D3D12_RESOURCE_STATE_RENDER_TARGET);};
-  color=makeTex(RW,RH,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-  motion=makeTex(RW,RH,DXGI_FORMAT_R16G16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-  upscaled=makeTex(W,H,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  for(auto& texture:ui)texture=makeTex(W,H,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-  for(auto tex:{color,motion,upscaled,ui[0],ui[1]}){d->CreateRenderTargetView(tex,nullptr,handle);handle.ptr+=rtvStep;}
-  hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=1;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+  createRenderInputs();handle.ptr+=2*rtvStep;
+  upscaled=colorTexture(W,H,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  for(auto& texture:ui)texture=colorTexture(W,H,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  for(auto tex:{upscaled,ui[0],ui[1]}){d->CreateRenderTargetView(tex,nullptr,handle);handle.ptr+=rtvStep;}
+  hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=HudProbe==HudLayout::rectangles?1:3;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
   check(d->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&imageSrv)),"display SRV heap");keep(imageSrv);
   D3D12_SHADER_RESOURCE_VIEW_DESC srv={};srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
   srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;
   d->CreateShaderResourceView(upscaled,&srv,imageSrv->GetCPUDescriptorHandleForHeapStart());
-  D3D12_ROOT_PARAMETER rp={};rp.ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;rp.Constants.Num32BitValues=8;rp.ShaderVisibility=D3D12_SHADER_VISIBILITY_VERTEX;
+  if(HudProbe!=HudLayout::rectangles){
+   srvStep=d->GetDescriptorHandleIncrementSize(hd.Type);
+   auto texture=imageSrv->GetCPUDescriptorHandleForHeapStart();
+   srv.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+   constexpr char name[]="$Cached3DHUD";
+   for(auto* overlay:ui){
+    check(overlay->SetPrivateData(WKPDID_D3DDebugObjectName,sizeof(name),name),"name probe HUD texture");
+    texture.ptr+=srvStep;d->CreateShaderResourceView(overlay,&srv,texture);
+   }
+  }
+  D3D12_ROOT_PARAMETER rp={};rp.ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;rp.Constants.Num32BitValues=sceneConstantCount;rp.ShaderVisibility=D3D12_SHADER_VISIBILITY_VERTEX;
   D3D12_ROOT_SIGNATURE_DESC rd={};rd.NumParameters=1;rd.pParameters=&rp;rd.Flags=D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
   ID3DBlob *blob=nullptr,*errors=nullptr;HRESULT hr=D3D12SerializeRootSignature(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&errors);if(errors)keep(errors);check(hr,"serialize root");keep(blob);
   check(d->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)),"root");keep(root);
@@ -161,6 +272,11 @@ struct Scene {
   check(d->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&displayPSO)),"display pipeline");keep(displayPSO);
   auto offsetPs=shader("FullPSOffset","ps_5_0");pd.PS={offsetPs->GetBufferPointer(),offsetPs->GetBufferSize()};
   check(d->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&displayOffsetPSO)),"display offset pipeline");keep(displayOffsetPSO);
+  if(HudProbe!=HudLayout::rectangles){
+   pd.PS={fullPs->GetBufferPointer(),fullPs->GetBufferSize()};
+   blend.BlendEnable=TRUE;blend.DestBlend=blend.DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;
+   check(d->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&overlayPSO)),"fullscreen HUD pipeline");keep(overlayPSO);
+  }
   const float xyz[8][3]={{-1,-1,-1},{1,-1,-1},{1,1,-1},{-1,1,-1},{-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1}};
   const UINT faces[6][6]={{0,1,2,0,2,3},{4,6,5,4,7,6},{0,4,5,0,5,1},{3,2,6,3,6,7},{0,3,7,0,7,4},{1,5,6,1,6,2}};
   const float colors[6][3]={{.95f,.22f,.18f},{.12f,.73f,.95f},{.8f,.25f,.9f},{.95f,.77f,.15f},{.16f,.8f,.48f},{.33f,.39f,.97f}};
@@ -171,9 +287,9 @@ struct Scene {
   if(GetEnvironmentVariableA("WF_CUBE_VALIDATE_HUDLESS",nullptr,0)>0)hudlessReadback=buffer(captureBytes,D3D12_HEAP_TYPE_READBACK);
   auto captureResource=[&](ID3D12Resource* tex,UINT channels,const char* name){auto desc=tex->GetDesc();Capture c={};c.source=tex;c.width=UINT(desc.Width);c.height=desc.Height;c.channels=channels;c.name=name;
    d->GetCopyableFootprints(&desc,0,1,0,&c.fp,nullptr,nullptr,&c.bytes);c.bytes=UINT64(c.fp.Footprint.RowPitch)*c.height;c.buffer=buffer(c.bytes,D3D12_HEAP_TYPE_READBACK);captures.push_back(c);};
-  captureResource(color,4,"input-decoded-rgba32f.bin");captureResource(depth,1,"depth-decoded-r32f.bin");captureResource(motion,2,"motion-decoded-rg32f.bin");captureResource(upscaled,4,"output-decoded-rgba32f.bin");
+  if(!ProfileProbe){captureResource(color,4,"input-decoded-rgba32f.bin");captureResource(depth,1,"depth-decoded-r32f.bin");captureResource(motion,2,"motion-decoded-rg32f.bin");captureResource(upscaled,4,"output-decoded-rgba32f.bin");}
   // Fixed R16F exposure texture, same resource format as the game.
-  auto ed=dd;ed.Width=ed.Height=1;ed.Format=DXGI_FORMAT_R16_FLOAT;ed.Flags=D3D12_RESOURCE_FLAG_NONE;
+  const auto ed=textureDesc(1,1,DXGI_FORMAT_R16_FLOAT,D3D12_RESOURCE_FLAG_NONE);
   exposure=resource(D3D12_HEAP_TYPE_DEFAULT,ed,D3D12_RESOURCE_STATE_COPY_DEST);
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT ef{};UINT64 eb=0;d->GetCopyableFootprints(&ed,0,1,0,&ef,nullptr,nullptr,&eb);
   auto eu=buffer(eb,D3D12_HEAP_TYPE_UPLOAD);check(eu->Map(0,&empty,&p),"exposure map");memset(p,0,size_t(eb));
@@ -199,17 +315,18 @@ struct Scene {
   auto uiRt=rtv->GetCPUDescriptorHandleForHeapStart();uiRt.ptr+=(5+i)*rtvStep;
   if(uiReadable[i])barrier(ui[i],D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
   const float transparent[]={0,0,0,0};list->ClearRenderTargetView(uiRt,transparent,0,nullptr);
+  if(HudProbe!=HudLayout::rectangles)paintMenu(uiRt);
   auto cr=rtv->GetCPUDescriptorHandleForHeapStart();cr.ptr+=2*rtvStep;auto mr=cr;mr.ptr+=rtvStep;auto ur=mr;ur.ptr+=rtvStep;
   const float bg[]={.035f,.05f,.08f,1},zero[]={0,0,0,0},sentinel[]={-9,-9,-9,-9};
   list->ClearRenderTargetView(cr,bg,0,nullptr);list->ClearRenderTargetView(mr,zero,0,nullptr);list->ClearRenderTargetView(ur,sentinel,0,nullptr);
   list->ClearDepthStencilView(ds,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);D3D12_CPU_DESCRIPTOR_HANDLE mrt[]={cr,mr};list->OMSetRenderTargets(2,mrt,FALSE,&ds);
   D3D12_VIEWPORT vp={0,0,float(RW),float(RH),0,1};D3D12_RECT sc={0,0,LONG(RW),LONG(RH)};list->RSSetViewports(1,&vp);list->RSSetScissorRects(1,&sc);
-  list->SetGraphicsRootSignature(root);float settings[]={angle,float(W)/H,0,lastAngle,0,0,float(RW),float(RH)};list->SetGraphicsRoot32BitConstants(0,8,settings,0);
+  list->SetGraphicsRootSignature(root);float settings[sceneConstantCount]={angle,float(W)/H,0,lastAngle,0,0,float(RW),float(RH)};list->SetGraphicsRoot32BitConstants(0,sceneConstantCount,settings,0);
   D3D12_VERTEX_BUFFER_VIEW view={vb->GetGPUVirtualAddress(),36*sizeof(V),sizeof(V)};list->IASetVertexBuffers(0,1,&view);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);list->DrawInstanced(36,1,0,0);
   // Original mesh/camera/fragment shader; separate rasterization preserves unjittered depth/MV.
   auto jitterDS=dsv->GetCPUDescriptorHandleForHeapStart();jitterDS.ptr+=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
   list->ClearDepthStencilView(jitterDS,D3D12_CLEAR_FLAG_DEPTH,0,0,0,nullptr);list->ClearRenderTargetView(cr,bg,0,nullptr);
-  list->OMSetRenderTargets(1,&cr,FALSE,&jitterDS);list->SetPipelineState(colorOnlyPSO);settings[4]=fsr.jx;settings[5]=fsr.jy;list->SetGraphicsRoot32BitConstants(0,8,settings,0);list->DrawInstanced(36,1,0,0);
+  list->OMSetRenderTargets(1,&cr,FALSE,&jitterDS);list->SetPipelineState(colorOnlyPSO);settings[4]=fsr.jx;settings[5]=fsr.jy;list->SetGraphicsRoot32BitConstants(0,sceneConstantCount,settings,0);list->DrawInstanced(36,1,0,0);
   barrier(color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);barrier(motion,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   barrier(depth,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);barrier(upscaled,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   fsr.run(list,color,depth,motion,exposure,upscaled,dt,reset);
@@ -248,14 +365,16 @@ struct Scene {
    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);list->DrawInstanced(3,1,0,0);
    list->SetGraphicsRootSignature(root);
   }
-  if(menuOpen){
-   const LONG x=LONG(W*.70),left=LONG(W*.73),right=LONG(W*.94);
-   const D3D12_RECT panel={x,LONG(H*.10),LONG(W*.97),LONG(H*.82)};
-   const float dark[]={.04f,.05f,.08f,1},button[]={.16f,.22f,.32f,1},accent[]={.5f,.8f,1,1};
-   list->ClearRenderTargetView(rt,dark,1,&panel);
-   list->ClearRenderTargetView(uiRt,dark,1,&panel);
-   for(int row=0;row<5;++row){const LONG top=LONG(H*(.20+.105*row));const D3D12_RECT box={left,top,right,top+LONG(H*.075)};
-    list->ClearRenderTargetView(rt,row==2?accent:button,1,&box);list->ClearRenderTargetView(uiRt,row==2?accent:button,1,&box);}
+  if(HudProbe==HudLayout::separateList){
+   finish();
+   check(hudAllocator->Reset(),"reset HUD allocator");check(hudList->Reset(hudAllocator,nullptr),"reset HUD list");
+   std::swap(list,hudList);
+  }
+  if(HudProbe!=HudLayout::rectangles){
+   drawOverlay(i,rt,vp,sc);
+   list->SetGraphicsRootSignature(root);
+  }else if(menuOpen){
+   paintMenu(rt);paintMenu(uiRt);
   }
   if(fg.nativeProxyTest){
    barrier(ui[i],D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);uiReadable[i]=true;
@@ -273,7 +392,7 @@ struct Scene {
     barrier(scene,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);scene->Release();hudlessCopied=true;
    }
   }
-  settings[2]=1;list->SetGraphicsRoot32BitConstants(0,8,settings,0);list->SetPipelineState(linePSO);view={hud->GetGPUVirtualAddress(),UINT(graph.size()*sizeof(V)),sizeof(V)};
+  settings[2]=1;list->SetGraphicsRoot32BitConstants(0,sceneConstantCount,settings,0);list->SetPipelineState(linePSO);view={hud->GetGPUVirtualAddress(),UINT(graph.size()*sizeof(V)),sizeof(V)};
   list->IASetVertexBuffers(0,1,&view);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);/* HUD graph omitted from interpolation input; window title remains. */
   if(capture){barrier(back[i],D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
    D3D12_TEXTURE_COPY_LOCATION a={},b={};a.pResource=readback;a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;a.PlacedFootprint=footprint;
@@ -283,6 +402,7 @@ struct Scene {
   barrier(color,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);barrier(motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
   barrier(depth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_DEPTH_WRITE);barrier(upscaled,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
   encodeMs=elapsed(t0,Clock::now())*1000;finish();
+  if(HudProbe==HudLayout::separateList)std::swap(list,hudList);
   // WineForge-Internal: fsr4/preserve-primary-submission-timing-v1.
   const double primarySubmitWaitMs=submitWaitMs;puts("REUSE_BEGIN same_list new_recording no_FSR");
   check(allocator->Reset(),"reuse allocator");check(list->Reset(allocator,nullptr),"reuse list");
@@ -356,6 +476,9 @@ static int runScene(HWND window,HWND canvas,HWND label,const std::wstring& base)
   csv=_wfopen((base+L"\\frames.csv").c_str(),L"wx");need(csv!=nullptr,"exclusive frames CSV");setvbuf(csv,nullptr,_IOLBF,0);
   fprintf(csv,"frame,elapsed_s,wall_frame_ms,encode_ms,submit_wait_ms,present_ms,backend,fsr4_dispatches,original_dispatches,allocated_bytes,context_creates,context_destroys,submitted_fence,completed_fence,outstanding,capture,capture_io_ms,reset,angle,process_working_set,process_private,local_usage,local_budget,nonlocal_usage,nonlocal_budget,memory_sample,reuse_wait_ms,menu_open,real_callbacks,generated_callbacks\n");
   Scene s;const auto initStart=Clock::now();s.init(canvas);printf("INITIALIZED seconds=%.6f\n",elapsed(initStart,Clock::now()));
+  need(!ProfileProbe||s.externalFg,"profile probe requires external FG");
+  if(HudProbe!=HudLayout::rectangles)
+   printf("HUD_BOUNDARY_PROBE_BEGIN layout=%s explicit=%u\n",HudProbe==HudLayout::fullscreen?"fullscreen":"separate-list",unsigned(HudProbeExplicit));
   const auto start=Clock::now();auto previous=start;MemorySample memory;std::vector<double> history,measured;unsigned frames=0;uint64_t firstAllocation=0;
   const bool menuAB=GetEnvironmentVariableA("WF_CUBE_MENU_AB",nullptr,0)>0;
   const unsigned captureFrame=option("WF_CUBE_CAPTURE_FRAME",10001,0,10000);
@@ -365,26 +488,65 @@ static int runScene(HWND window,HWND canvas,HWND label,const std::wstring& base)
    need(speedLength<sizeof(speedText)&&end&&!*end&&std::isfinite(angleSpeed)&&angleSpeed>=.01f&&angleSpeed<=2.f,
         "bounded cube angle speed");}
   while(frames<MaxFrames&&elapsed(start,Clock::now())<MaxSeconds&&!stopRequested){
+   const unsigned phase=frames/FramesPerProfile;
+   const bool phaseStart=ProfileProbe&&frames%FramesPerProfile==0;
+   const bool firstInProfile=phaseStart&&phase<ProfileCount;
+   if(firstInProfile){
+    if(CheckAllProfiles&&!phase){
+     UINT count=0;
+     const auto hr=s.swap->GetLastPresentCount(&count);
+     printf("BACKEND_START hr=%08lx count=%u\n",(unsigned long)hr,count);
+     need(hr==S_OK&&!count&&s.fsr.ours,"expected fresh swapchain and Metal FSR");
+    }
+    printf("PROFILE_PROBE_BEGIN phase=%u name=%s frame=%u\n",phase,Profiles[phase].name,frames);
+    if(frames)s.switchProfile(phase);
+    const auto path=base+L"\\profile-"+std::to_wstring(phase);
+    need(SetEnvironmentVariableW(L"METAL_RIFE_DUMP_PREFIX",path.c_str())!=0,"profile capture prefix");
+   }
+   if(phaseStart&&!firstInProfile){
+    const bool enabled=phase>ProfileCount;
+    need(SetEnvironmentVariableW(L"Enabled_Metal_FG",enabled?L"1":L"0")!=0,"probe RIFE toggle");
+    const auto path=base+L"\\profile-"+std::to_wstring(phase);
+    need(SetEnvironmentVariableW(L"METAL_RIFE_DUMP_PREFIX",path.c_str())!=0,"toggle capture prefix");
+    printf("PROFILE_TOGGLE_BEGIN enabled=%u frame=%u\n",unsigned(enabled),frames);
+   }
    const auto frameStart=Clock::now();const double previousAuxMs=elapsed(previous,frameStart)*1000;
    const bool smallGate=MaxFrames==8;
-   const bool reset=frames==0||(smallGate&&frames==6);
-   const bool capture=(frames==captureFrame)||
-      (!menuAB&&(frames==4||(smallGate?frames==6:(s.captureCount==1&&elapsed(start,Clock::now())>=MaxSeconds*.75))));
+   const bool reset=firstInProfile||frames==0||(smallGate&&frames==6);
+   const bool capture=
+#ifdef WF_CUBE_AMD401
+      s.fg.readback &&
+#endif
+      (HudProbe!=HudLayout::rectangles?(!CheckAllProfiles&&frames==1):!ProfileProbe&&((frames==captureFrame)||
+      (!menuAB&&(frames==4||(smallGate?frames==6:(s.captureCount==1&&elapsed(start,Clock::now())>=MaxSeconds*.75))))));
    const double sceneSeconds=elapsed(start,Clock::now());
-   const bool menuOpen=menuAB&&sceneSeconds>=4&&sceneSeconds<8;
-   const float angle=menuAB?float(sceneSeconds*angleSpeed):float(frames)*(.65f/60);
+   const bool menuOpen=ProfileProbe||(menuAB&&sceneSeconds>=4&&sceneSeconds<8);
+   const float angle=menuAB&&!ProfileProbe?float(sceneSeconds*angleSpeed):float(frames)*(.65f/60);
    s.frame(angle,history,capture,16.667f,reset,menuOpen);
-   const auto copyStart=Clock::now();if(capture){const auto prefix=base+(frames==4?L"\\moving":smallGate?L"\\reset":L"\\late");s.exportFrame(prefix+L"-scene-rgba8.bin");if(s.hudlessReadback)s.exportHudless(prefix+L"-hudless-rgba8.bin");s.exportResources(prefix);}
+   const auto copyStart=Clock::now();if(capture){const auto prefix=base+(HudProbe!=HudLayout::rectangles?L"\\boundary":frames==4?L"\\moving":smallGate?L"\\reset":L"\\late");s.exportFrame(prefix+L"-scene-rgba8.bin");if(s.hudlessReadback)s.exportHudless(prefix+L"-hudless-rgba8.bin");s.exportResources(prefix);}
    const double copyMs=capture?elapsed(copyStart,Clock::now())*1000:0;
    const auto now=Clock::now();const double t=elapsed(start,now),ms=elapsed(previous,now)*1000;previous=now;
    const auto memoryStart=Clock::now();const bool sampled=memory.update(s,t);const double memoryMs=elapsed(memoryStart,Clock::now())*1000;const auto completed=s.fence->GetCompletedValue();need(completed==s.serial,"no unbounded queue backlog");
-   if(s.fsr.ours){if(!frames)firstAllocation=s.fsr.last.allocatedBytes;need(s.fsr.last.allocatedBytes==firstAllocation,"stable port allocation");}
+   if(s.fsr.ours){if(!frames||firstInProfile)firstAllocation=s.fsr.last.allocatedBytes;need(s.fsr.last.allocatedBytes==firstAllocation,"stable port allocation");}
    fprintf(csv,"%u,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%llu,%llu,%s,%u,%u,%llu,%llu,%llu,%u,%.6f,%u,%.9f,%s,%s,%s,%s,%s,%s,%u,%.6f,%u,%u,%u\n",
     frames,t,ms,s.encodeMs,s.submitWaitMs,s.presentMs,s.fsr.last.backend,
     static_cast<unsigned long long>(s.fsr.last.fsr4Dispatches),static_cast<unsigned long long>(s.fsr.last.originalDispatches),s.fsr.ours?std::to_string(s.fsr.last.allocatedBytes).c_str():"NA",s.fsr.creates,s.fsr.destroys,
     static_cast<unsigned long long>(s.serial),static_cast<unsigned long long>(completed),static_cast<unsigned long long>(s.serial-completed),capture,copyMs,reset,angle,
     memory.working.c_str(),memory.privateBytes.c_str(),memory.local.c_str(),memory.budget.c_str(),memory.nonlocal.c_str(),memory.nonlocalBudget.c_str(),sampled,s.reuseWaitMs,unsigned(menuOpen),s.fg.realCallbacks.load(),s.generatedCount());
    ++frames;history.push_back(ms);if(history.size()>180)history.erase(history.begin());if(frames>5&&!capture)measured.push_back(ms);
+   if(ProfileProbe&&frames%FramesPerProfile==0){
+    s.drainGeneration();
+    if(CheckAllProfiles){
+     UINT count=0;DXGI_FRAME_STATISTICS stats{};
+     const auto hr=s.swap->GetLastPresentCount(&count),shr=s.swap->GetFrameStatistics(&stats);
+     printf("BACKEND_DRAIN phase=%u hr=%08lx count=%u stats_hr=%08lx stats_count=%u refresh=%u\n",
+            phase,(unsigned long)hr,count,(unsigned long)shr,stats.PresentCount,stats.PresentRefreshCount);
+     s.reportHudProbe(frames);
+     need(hr==S_OK&&shr==S_OK&&count==2*frames&&stats.PresentCount==count,"two presentations per input");
+    }
+    if(phase<ProfileCount)printf("PROFILE_PROBE_END phase=%u name=%s frames=%u\n",phase,Profiles[phase].name,s.fsr.frames);
+    else printf("PROFILE_TOGGLE_END enabled=%u frame=%u\n",unsigned(phase>ProfileCount),frames);
+   }
    const auto uiStart=Clock::now();
    if(frames==1||sampled){double total=0;for(auto v:history)total+=v;const double avg=total/history.size();wchar_t text[256];
     swprintf(text,256,L"Direct FFX | %u x %u -> %u x %u | %.1f real FPS | %.2f ms | backend %u\nMenu %ls | FG generated %u | VSync OFF",RW,RH,W,H,1000/avg,avg,s.fsr.last.backend,menuOpen?L"OPEN":L"CLOSED",s.generatedCount());SetWindowTextW(label,text);
@@ -392,9 +554,21 @@ static int runScene(HWND window,HWND canvas,HWND label,const std::wstring& base)
    const double uiMs=elapsed(uiStart,Clock::now())*1000;
    printf("SCENE_AUX_TIMING frame=%u work_ms=%.6f previous_aux_ms=%.6f memory_ms=%.6f ui_ms=%.6f\n",frames-1,elapsed(frameStart,now)*1000-copyMs,previousAuxMs,memoryMs,uiMs);
   }
-  const bool cancelled=stopRequested;need(cancelled||(frames>=8&&(menuAB||s.captureCount==2)),"completed frames and captures");
-  if(s.externalFg){using Drain=unsigned(WINAPI*)();auto module=GetModuleHandleW(L"dxgi.dll");auto drain=module?reinterpret_cast<Drain>(GetProcAddress(module,"WfFgProbeDrain")):nullptr;need(drain!=nullptr,"external FG drain export");drain();}
-  else s.fg.drain();need(s.generatedCount()>0,"generated frame outputs");s.fsr.verify();s.fsr.close();
+  const bool cancelled=stopRequested;
+#ifdef WF_CUBE_AMD401
+  need(!cancelled&&frames==MaxFrames&&s.captureCount==(s.fg.readback?2u:0u),"FG401 completed frames and captures");
+#else
+  need(cancelled||(ProfileProbe?frames==MaxFrames:frames>=8&&(menuAB||s.captureCount==2)),"completed frames and captures");
+#endif
+  s.drainGeneration();
+#ifdef WF_CUBE_AMD401
+  printf("FG401_DRAIN elapsed_s=%.9f\n",elapsed(start,Clock::now()));
+  s.fg.verifyOutput(frames,base);
+#else
+  if(HudProbe!=HudLayout::rectangles)s.reportHudProbe();
+  else need(s.generatedCount()>0,"generated frame outputs");
+#endif
+  s.fsr.verify();s.fsr.close();
   printf("%s direct_ffx_cube frames=%u captures=%u duration_s=%.6f contexts_created=%u contexts_destroyed=%u inflight_limit=1\n",cancelled?"CANCELLED":"PASS",frames,s.captureCount,elapsed(start,Clock::now()),s.fsr.creates,s.fsr.destroys);
   fclose(csv);return cancelled?2:0;
  }catch(const std::exception& e){printf("FAIL direct_ffx_cube %s\n",e.what());if(csv)fclose(csv);return 1;}
@@ -403,6 +577,27 @@ int wmain(){setvbuf(stdout,nullptr,_IONBF,0);SetErrorMode(SEM_FAILCRITICALERRORS
  try{
   W=option("WF_CUBE_WIDTH",128,32,3440);H=option("WF_CUBE_HEIGHT",96,24,1440);RW=option("WF_CUBE_RENDER_WIDTH",W/2,1,W);RH=option("WF_CUBE_RENDER_HEIGHT",H/2,1,H);
   MaxFrames=option("WF_CUBE_FRAMES",8,8,10000);MaxSeconds=option("WF_CUBE_SECONDS",20,1,60);Visible=option("WF_CUBE_VISIBLE",0,0,1)!=0;
+  char profileMode[4]{};
+  const DWORD profileLength=GetEnvironmentVariableA("WF_CUBE_PROFILE_PROBE",profileMode,sizeof(profileMode));
+  ProfileProbe=profileLength>0;
+  CheckAllProfiles=profileLength==3&&strcmp(profileMode,"all")==0;
+  ProfileToggleRife=ProfileProbe&&GetEnvironmentVariableA("WF_CUBE_PROFILE_TOGGLE_RIFE",nullptr,0)>0;
+  char hudLayout[32]{};const DWORD hudLength=GetEnvironmentVariableA("WF_CUBE_HUD_BOUNDARY_PROBE",hudLayout,sizeof(hudLayout));
+  if(hudLength){
+   need(ProfileProbe&&!ProfileToggleRife&&hudLength<sizeof(hudLayout),"HUD boundary probe configuration");
+   if(strcmp(hudLayout,"fullscreen")==0)HudProbe=HudLayout::fullscreen;
+   else if(strcmp(hudLayout,"separate-list")==0)HudProbe=HudLayout::separateList;
+   else need(false,"known HUD layout");
+   HudProbeExplicit=GetEnvironmentVariableA("WF_CUBE_EXPLICIT_HUD_BOUNDARY",nullptr,0)>0;
+  }
+  if(CheckAllProfiles){
+   need(HudProbe==HudLayout::separateList&&!ProfileToggleRife,"all profiles require separate-list HUD capture");
+   Profiles=AllProfiles;ProfileCount=sizeof(AllProfiles)/sizeof(*AllProfiles);
+   // Cover the complete Ultra Performance jitter sequence by default.
+   FramesPerProfile=option("WF_CUBE_FRAMES_PER_PROFILE",75,8,360);
+  }
+  if(ProfileProbe){selectProfile(0);MaxFrames=FramesPerProfile*(ProfileCount+(ProfileToggleRife?2:0));}
+  if(!CheckAllProfiles&&HudProbe!=HudLayout::rectangles)MaxFrames=FramesPerProfile;
   ViewW=std::min(W,UINT(1200));ViewH=std::max(1u,UINT(uint64_t(H)*ViewW/W));
   wchar_t dir[2048]{};const DWORD n=GetEnvironmentVariableW(L"FSR_LAB_OUTPUT_DIR",dir,2048);need(n&&n<2048,"output directory");
   WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"FFXGamepathCube";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);need(RegisterClassW(&wc)!=0,"window class");

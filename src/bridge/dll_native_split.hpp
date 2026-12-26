@@ -6,6 +6,7 @@
 #include <functional>
 #include <vector>
 #include <mutex>
+#include "hud_texture_dump.hpp"
 struct DllNativeSplit {
  struct CpuTimes {
   double upstreamSubmit=0,upstreamWait=0,nativeTotal=0,downstreamSubmit=0,completionWait=0;
@@ -26,6 +27,8 @@ struct DllNativeSplit {
  inline static DllNativeSplit* current=nullptr;
  ID3D12Device* device;ID3D12GraphicsCommandList* head;ID3D12CommandQueue* queue=nullptr;
  ID3D12CommandAllocator* allocator=nullptr;ID3D12GraphicsCommandList* tail=nullptr;ID3D12Fence* fence=nullptr;
+ using TailSubmitted=void(WINAPI*)(ID3D12CommandQueue*,ID3D12GraphicsCommandList*,ID3D12GraphicsCommandList*);
+ TailSubmitted tailSubmitted=nullptr;
  void** originalList;void** originalQueue;
  std::array<void*,81> listTable{};std::array<void*,19> queueTable{};
  std::function<void()> native;bool submitted=false,completed=false,abandoned=false;volatile LONG nativeCalls=0;
@@ -72,6 +75,9 @@ struct DllNativeSplit {
  // One explicitly selected recording; read-only metadata, no state changes.
  inline static unsigned recordingCount=0;
  unsigned uiTraceFrame=0,uiTraceEvents=0;
+ HudTextureDump hudDump;
+ bool hudCapture=false,hudTriggered=false,reportMissingHud=false;
+ static HudDumpTrigger& hudTrigger(){static HudDumpTrigger trigger;return trigger;}
  void traceResource(const char* role,ID3D12Resource* r){
   if(!uiTraceFrame||!r||uiTraceEvents>=512)return;
   ++uiTraceEvents;auto d=r->GetDesc();char name[160]{};UINT bytes=sizeof(name)-1;
@@ -112,7 +118,15 @@ struct DllNativeSplit {
  static void STDMETHODCALLTYPE forwardOMSetBlendFactor(ID3D12GraphicsCommandList7 *This, const FLOAT blend_factor[4]){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(23,"OMSetBlendFactor");s.tail->OMSetBlendFactor(blend_factor);}
  static void STDMETHODCALLTYPE forwardOMSetStencilRef(ID3D12GraphicsCommandList7 *This, UINT stencil_ref){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(24,"OMSetStencilRef");s.tail->OMSetStencilRef(stencil_ref);}
  static void STDMETHODCALLTYPE forwardSetPipelineState(ID3D12GraphicsCommandList7 *This, ID3D12PipelineState *pipeline_state){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(25,"SetPipelineState");s.tail->SetPipelineState(pipeline_state);}
- static void STDMETHODCALLTYPE forwardResourceBarrier(ID3D12GraphicsCommandList7 *This, UINT barrier_count, const D3D12_RESOURCE_BARRIER *barriers){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(26,"ResourceBarrier");s.observeColors(barrier_count,barriers);if(s.uiTraceFrame)for(UINT i=0;i<barrier_count;++i)if(barriers[i].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){const auto& b=barriers[i].Transition;s.traceResource("transition",b.pResource);if(s.uiTraceEvents<512)printf("UI_TRACE states=%u->%u subresource=%u\n",unsigned(b.StateBefore),unsigned(b.StateAfter),b.Subresource);}s.tail->ResourceBarrier(barrier_count, barriers);}
+ static void STDMETHODCALLTYPE forwardResourceBarrier(ID3D12GraphicsCommandList7 *This, UINT barrier_count, const D3D12_RESOURCE_BARRIER *barriers){
+  auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(26,"ResourceBarrier");s.observeColors(barrier_count,barriers);
+  if(s.uiTraceFrame)for(UINT i=0;i<barrier_count;++i)if(barriers[i].Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION){
+   const auto& b=barriers[i].Transition;s.traceResource("transition",b.pResource);
+   if(s.uiTraceEvents<512)printf("UI_TRACE states=%u->%u subresource=%u\n",unsigned(b.StateBefore),unsigned(b.StateAfter),b.Subresource);
+  }
+  s.tail->ResourceBarrier(barrier_count,barriers);
+  if(s.hudCapture)s.hudDump.observe(s.device,s.tail,barrier_count,barriers);
+ }
  static void STDMETHODCALLTYPE forwardExecuteBundle(ID3D12GraphicsCommandList7 *This, ID3D12GraphicsCommandList *command_list){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(27,"ExecuteBundle");s.tail->ExecuteBundle(command_list);}
  static void STDMETHODCALLTYPE forwardSetDescriptorHeaps(ID3D12GraphicsCommandList7 *This, UINT heap_count, ID3D12DescriptorHeap *const *heaps){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(28,"SetDescriptorHeaps");s.tail->SetDescriptorHeaps(heap_count, heaps);}
  static void STDMETHODCALLTYPE forwardSetComputeRootSignature(ID3D12GraphicsCommandList7 *This, ID3D12RootSignature *root_signature){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(29,"SetComputeRootSignature");s.tail->SetComputeRootSignature(root_signature);}
@@ -215,7 +229,9 @@ struct DllNativeSplit {
    auto t2=t0?CpuTimes::now():0;
    puts("BRIDGE upstream GPU complete before native");s.native();InterlockedIncrement(&s.nativeCalls);
   auto t3=t0?CpuTimes::now():0;
-  ID3D12CommandList* continuation[]={s.tail};original(q,1,continuation);check(q->Signal(s.fence,2),"bridge completion fence");puts("BRIDGE native complete before continuation submission");if(index+1<n)original(q,n-index-1,lists+index+1);
+  ID3D12CommandList* continuation[]={s.tail};original(q,1,continuation);check(q->Signal(s.fence,2),"bridge completion fence");
+  if(s.tailSubmitted)s.tailSubmitted(q,s.head,s.tail);
+  puts("BRIDGE native complete before continuation submission");if(index+1<n)original(q,n-index-1,lists+index+1);
   // WineForge-Internal: fsr-lab/detach-completed-list-generation-v1.
   // Only this recording belongs to the insertion. Caller may reset/reuse the
   // physical list before the next FFX dispatch releases our completion resources.
@@ -229,7 +245,16 @@ struct DllNativeSplit {
   char earlyOption[2]{};requireEarlyUi=GetEnvironmentVariableA("METAL_FG_REQUIRE_EARLY_HUDLESS",earlyOption,2)==1&&earlyOption[0]=='1';
   const unsigned recording=++recordingCount;char traceValue[16]{};
   DWORD traceLength=GetEnvironmentVariableA("METAL_FG_UI_TRACE_FRAME",traceValue,sizeof(traceValue));
-  if(traceLength&&traceLength<sizeof(traceValue)&&strtoul(traceValue,nullptr,10)==recording){uiTraceFrame=recording;printf("UI_TRACE begin frame=%u list=%p max_events=512\n",recording,head);}
+  const bool selected=traceLength&&traceLength<sizeof(traceValue)&&strtoul(traceValue,nullptr,10)==recording;
+  auto& trigger=hudTrigger();
+  hudTriggered=trigger.beginRecording();
+  hudCapture=selected||hudTriggered;
+  reportMissingHud=selected||(hudTriggered&&trigger.lastRecording());
+  if(hudCapture)hudDump.enable();
+  if(selected||(hudTriggered&&(trigger.firstRecording()||trigger.lastRecording()))){
+   uiTraceFrame=recording;
+   printf("UI_TRACE begin frame=%u list=%p max_events=512\n",recording,head);
+  }
 
   check(device->CreateCommandAllocator(head->GetType(),IID_PPV_ARGS(&allocator)),"bridge allocator");
   check(device->CreateCommandList(0,head->GetType(),allocator,nullptr,IID_PPV_ARGS(&tail)),"bridge continuation");
@@ -310,8 +335,49 @@ struct DllNativeSplit {
   listTable[80]=reinterpret_cast<void*>(&forwardBarrier);
 
   head->AddRef();current=this;*reinterpret_cast<void***>(head)=listTable.data();
+  if(uiCaptureAllowed){
+   using Trace=void(WINAPI*)(ID3D12GraphicsCommandList*,ID3D12GraphicsCommandList*);
+   static auto trace=[]()->Trace{
+    if(!GetEnvironmentVariableW(L"METAL_FG_HUD_TRACE_PATH",nullptr,0)&&
+       !GetEnvironmentVariableW(L"METAL_FG_HUD_QUEUE_BOUNDARY",nullptr,0))return nullptr;
+    auto dxgi=GetModuleHandleW(L"dxgi.dll");
+    return dxgi?reinterpret_cast<Trace>(GetProcAddress(dxgi,"WfFgTraceContinuation")):nullptr;
+   }();
+   if(trace)trace(head,tail);
+   static auto submitted=[]()->TailSubmitted{
+    if(!GetEnvironmentVariableW(L"METAL_FG_HUD_QUEUE_BOUNDARY",nullptr,0))return nullptr;
+    auto dxgi=GetModuleHandleW(L"dxgi.dll");
+    return dxgi?reinterpret_cast<TailSubmitted>(GetProcAddress(dxgi,"WfFgHudTailSubmitted")):nullptr;
+   }();
+   tailSubmitted=submitted;
+  }
   puts("BRIDGE recorded insertion; no GPU submission yet");
  }
- void completion(){const UINT64 value=2;auto start=CpuTimes::enabled()?CpuTimes::now():0;if(fence->GetCompletedValue()<value){HANDLE e=CreateEventW(nullptr,FALSE,FALSE,nullptr);need(e!=nullptr,"completion event");check(fence->SetEventOnCompletion(value,e),"completion event registration");DWORD w=WaitForSingleObject(e,10000);CloseHandle(e);if(w!=WAIT_OBJECT_0){puts("BRIDGE_COMPLETION_TIMEOUT orphaning split (was ExitProcess(83))");return;}}need(submitted&&nativeCalls==1,"one successful native insertion");if(start&&!completed){cpuTimes.completionWait=CpuTimes::ms(CpuTimes::now()-start);cpuTimes.report(this);}completed=true;}
- ~DllNativeSplit(){if(submitted&&!completed)puts("BRIDGE_ORPHAN_SPLIT reason=destroyed_before_completion (was ExitProcess(73); D3D12 defers release until GPU idle)");if(current==this){*reinterpret_cast<void***>(head)=originalList;current=nullptr;}if(queue)queue->Release();fence->Release();tail->Release();allocator->Release();head->Release();}
+ void completion(){
+  const UINT64 value=2;
+  auto start=CpuTimes::enabled()?CpuTimes::now():0;
+  if(fence->GetCompletedValue()<value){
+   HANDLE e=CreateEventW(nullptr,FALSE,FALSE,nullptr);need(e!=nullptr,"completion event");
+   check(fence->SetEventOnCompletion(value,e),"completion event registration");
+   DWORD w=WaitForSingleObject(e,10000);CloseHandle(e);
+   if(w!=WAIT_OBJECT_0){puts("BRIDGE_COMPLETION_TIMEOUT orphaning split (was ExitProcess(83))");return;}
+  }
+  need(submitted&&nativeCalls==1,"one successful native insertion");
+  if(start&&!completed){cpuTimes.completionWait=CpuTimes::ms(CpuTimes::now()-start);cpuTimes.report(this);}
+  if(!completed&&hudCapture){
+   if(hudTriggered&&hudDump.copyRecorded())hudTrigger().finish();
+   if(fence->GetCompletedValue()==value)hudDump.save(reportMissingHud);
+   else hudDump.abandonSubmittedCopy();
+  }
+  completed=true;
+ }
+ ~DllNativeSplit(){
+  if(submitted&&!completed){
+   puts("BRIDGE_ORPHAN_SPLIT reason=destroyed_before_completion (was ExitProcess(73); D3D12 defers release until GPU idle)");
+   if(!abandoned)hudDump.abandonSubmittedCopy();
+  }
+  if(current==this){*reinterpret_cast<void***>(head)=originalList;current=nullptr;}
+  if(queue)queue->Release();
+  fence->Release();tail->Release();allocator->Release();head->Release();
+ }
 };

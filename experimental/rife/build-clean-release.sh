@@ -27,7 +27,7 @@ command -v "$winebuild_tool" >/dev/null 2>&1 || {
 }
 stage=$(mktemp -d "$local_dir/release-stage-XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT HUP INT TERM
-mkdir -p -- "$stage/lib/wine/x86_64-windows" "$stage/licenses"
+mkdir -p -- "$stage/lib/wine/x86_64-windows" "$stage/lib/wine/aarch64-windows" "$stage/licenses"
 cp -p -- "$native_input" "$stage/lib/metal-fsr4.dylib"
 cp -p -- "$root/LICENSE" "$stage/LICENSE"
 cp -p -- "$root/licenses/THIRD-PARTY-NOTICES.txt" "$stage/licenses/THIRD-PARTY-NOTICES.txt"
@@ -49,6 +49,9 @@ cp -p -- "$root/licenses/THIRD-PARTY-NOTICES.txt" "$stage/licenses/THIRD-PARTY-N
 # Both observed FidelityFX basenames resolve to the same single PE payload.
 ln -s amd_fidelityfx_loader_dx12.dll \
     "$stage/lib/wine/x86_64-windows/amd_fidelityfx_upscaler_dx12.dll"
+# Apple CrossArchitecture searches this directory even for the x64 game PE.
+ln -s ../x86_64-windows/amd_fidelityfx_loader_dx12.dll \
+    "$stage/lib/wine/aarch64-windows/amd_fidelityfx_loader_dx12.dll"
 
 # WineForge-Internal: fsr4/process-scoped-fg-observer-builtin-v1.
 # The FG entry forwards all calls to the game's untouched AMD provider.

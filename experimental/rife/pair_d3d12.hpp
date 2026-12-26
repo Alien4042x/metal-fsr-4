@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <memory>
 #include <functional>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include "pair_abi.h"
 #include "gpu_ui_compositor.hpp"
+#include "../../src/bridge/hud_texture_dump.hpp"
 
 // Experimental single-recording transport. Caller must supply a HUD-free pair.
 // No DXGI interception, presentation, UI extraction or frame-history ownership.

@@ -9,6 +9,7 @@ struct SceneFFX {
  uint64_t selected=0;int32_t phaseCount=0;unsigned frames=0,resets=0,creates=0,destroys=0;float jx=0,jy=0;
  bool ours=false;std::string label;WfFsr4Status last{};
  void init(ID3D12Device* device){
+  frames=0;resets=0;last={};selected=0;label.clear();
   char choice[32]{};need(GetEnvironmentVariableA("WF_CUBE_PROVIDER",choice,32)>0,"explicit provider selection");
   ours=strcmp(choice,"fsr4")==0;need(ours||strcmp(choice,"original31")==0,"known provider selection");
   module=LoadLibraryExW(L"amd_fidelityfx_loader_dx12.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);need(module!=nullptr,"scene loader");
@@ -35,7 +36,10 @@ struct SceneFFX {
   printf("CONTEXT_CREATE_RETURN rc=%d context=%p\n",int(createRc),context);
   need(createRc==0&&context,"create selected FFX context");++creates;verify();
   ffxQueryDescUpscaleGetJitterPhaseCount phase{};phase.header.type=FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
-  phase.renderWidth=RW;phase.displayWidth=W;phase.pOutPhaseCount=&phaseCount;need(query(&context,&phase.header)==0&&phaseCount>0&&phaseCount<=64,"jitter phases");
+  // Ultra Performance uses about 72 phases. Only a positive divisor is
+  // required for the jitter index, including after a profile change.
+  phaseCount=0;
+  phase.renderWidth=RW;phase.displayWidth=W;phase.pOutPhaseCount=&phaseCount;need(query(&context,&phase.header)==0&&phaseCount>0,"jitter phases");
   printf("CONTEXT_CREATE count=%u selected=%s phases=%d\n",creates,label.c_str(),phaseCount);
  }
  void verify(){if(!selected){puts("VERIFY skipped (fallback provider)");return;}ffxQueryGetProviderVersion active{};active.header.type=FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
