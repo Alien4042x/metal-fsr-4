@@ -12,7 +12,9 @@ inline void log(const char*,...);
 class Triplet {
     enum Phase { Off, Armed, FirstPending, Next, PairPending } phase=Off;
     static constexpr UINT width=3440,height=1440;
-    static constexpr const wchar_t* names[]={L"previous.raw",L"generated.raw",L"current.raw"};
+    static constexpr const wchar_t* names[]={L"previous.raw",L"generated.raw",L"current.raw",
+                                              L"clean_previous.raw",L"clean_current.raw"};
+    UINT slots=3;
     wchar_t base[MAX_PATH]{};
     UINT prefix=0;
     UINT64 nextPoll=0,previous=0,slotBytes=0;
@@ -71,7 +73,7 @@ class Triplet {
         heap.Type=D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width=3*slotBytes;
+        desc.Width=slots*slotBytes;
         desc.Height=desc.DepthOrArraySize=desc.MipLevels=desc.SampleDesc.Count=1;
         desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         return SUCCEEDED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
@@ -105,12 +107,12 @@ class Triplet {
     bool save() {
         const auto size=rowBytes*height;
         std::unique_ptr<unsigned char[]> packed(new(std::nothrow) unsigned char[size]);
-        D3D12_RANGE read{0,SIZE_T(3*slotBytes)},none{};
+        D3D12_RANGE read{0,SIZE_T(slots*slotBytes)},none{};
         void* mapped=nullptr;
         if(!packed || FAILED(buffer->Map(0,&read,&mapped)))return false;
-        char hashes[3][65]{};
+        char hashes[5][65]{};
         UINT saved=0;
-        for(;mapped && saved<3;++saved) {
+        for(;mapped && saved<slots;++saved) {
             const auto* src=static_cast<const unsigned char*>(mapped)+saved*slotBytes;
             for(UINT y=0;y<height;++y)
                 std::memcpy(packed.get()+y*rowBytes,src+y*layout.Footprint.RowPitch,rowBytes);
@@ -119,14 +121,15 @@ class Triplet {
         }
         buffer->Unmap(0,&none);
         // Publish the manifest last. Never replace a previous run's files.
-        if(saved==3) {
+        if(saved==slots) {
             char json[768]{};
             int n=std::snprintf(json,sizeof(json),
                 "{\"version\":1,\"previous_id\":%llu,\"generated_id\":%llu,\"current_id\":%llu,"
                 "\"width\":%u,\"height\":%u,\"format\":%u,\"row_bytes\":%u,\"transfer\":%u,"
-                "\"previous_sha256\":\"%s\",\"generated_sha256\":\"%s\",\"current_sha256\":\"%s\"}\n",
+                "\"previous_sha256\":\"%s\",\"generated_sha256\":\"%s\",\"current_sha256\":\"%s\","
+                "\"clean_previous_sha256\":\"%s\",\"clean_current_sha256\":\"%s\"}\n",
                 previous,previous+1,previous+1,width,height,unsigned(layout.Footprint.Format),
-                rowBytes,transfer,hashes[0],hashes[1],hashes[2]);
+                rowBytes,transfer,hashes[0],hashes[1],hashes[2],hashes[3],hashes[4]);
             wchar_t temporary[MAX_PATH]{};
             std::wcscpy(temporary,path(L"triplet.json.part"));
             if(n>0 && size_t(n)<sizeof(json) && writeNew(temporary,json,DWORD(n))) {
@@ -153,7 +156,7 @@ public:
     // resources to their incoming states. Accept only the swapchain contract
     // (PRESENT and UAV). Append to the physical continuation before its Close.
     void record(ID3D12Device* device,ID3D12GraphicsCommandList* tail,
-                const ffxDispatchDescFrameGeneration& fg,bool prepareReset) {
+                const ffxDispatchDescFrameGeneration& fg,bool prepareReset,ID3D12Resource* clean) {
         if(phase!=Armed && phase!=Next)return;
         const bool first=phase==Armed;
         if(first && (fg.reset || prepareReset || !triggered()))return;
@@ -172,17 +175,22 @@ public:
            !(out.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
            fg.backbufferTransferFunction>FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB)
             return fail("surface");
+        if(first && clean)slots=5;
+        if(slots==5 && (!clean || clean==real || clean==generated || !valid(clean->GetDesc()) ||
+                        clean->GetDesc().Format!=d.Format))return fail("clean_surface");
         if(first) {
             if(!allocate(device,d))return fail("readback_layout_or_allocation");
             previous=fg.frameID;
             transfer=fg.backbufferTransferFunction;
             copy(tail,real,D3D12_RESOURCE_STATE_PRESENT,0);
+            if(slots==5)copy(tail,clean,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,3);
             phase=FirstPending;
         } else {
             if(d.Format!=layout.Footprint.Format || fg.backbufferTransferFunction!=transfer)
                 return fail("format_changed");
             copy(tail,generated,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,1);
             copy(tail,real,D3D12_RESOURCE_STATE_PRESENT,2);
+            if(slots==5)copy(tail,clean,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,4);
             phase=PairPending;
         }
     }

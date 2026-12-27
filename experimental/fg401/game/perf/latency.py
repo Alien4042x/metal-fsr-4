@@ -61,7 +61,8 @@ def instrument(source,cap,budget,clouds=0):
 def summarize(rows,cap,count=None,adaptive=False):
     keys='i cap start returned released before after first second'.split()
     count=smoke.COUNT if count is None else count
-    need(12<=count<=360 and len(rows)==count*len(smoke.QUALITY_PROFILES),'incomplete latency run')
+    limit=1200 if len(smoke.QUALITY_PROFILES)==1 else 360
+    need(12<=count<=limit and len(rows)==count*len(smoke.QUALITY_PROFILES),'incomplete latency run')
     samples=[]
     budgets='budget' in rows[0]
     need(budgets or not adaptive,'missing adaptive budget')

@@ -71,7 +71,7 @@ def build_scene(output, profiles):
     old = 'option("WF_CUBE_SECONDS",20,1,60)'
     need(source.count(old) == 1, 'unexpected scene time limit')
     source = source.replace(old, f'option("WF_CUBE_SECONDS",20,1,{LIMIT})')
-    if len(profiles) > 1:
+    if profiles != (BALANCED,):
         source = kcd_source(source, profiles)
     cxx = os.environ.get('MINGW_CXX', str(Path.home() / 'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
     subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-municode',
@@ -119,8 +119,9 @@ def validate(run, cfg, fx, env, profiles):
          wrapped['WINE_DXGI_PROXY_EXE'] == EXE and wrapped['METAL_FSR4_ORIGINAL_FG'] == app.win(app.FG),
          'wrong cube routing')
     record = app.manifest(run, cfg, wrapped)
-    record.update(scene=app.sha(fx / EXE), frames=int(env['WF_CUBE_FRAMES']), scene_limit=LIMIT, visible=False,
-                  kcd_inputs=len(profiles) > 1, quality=profiles == QUALITY_PROFILES,
+    record.update(scene=app.sha(fx / EXE), frames=int(env['WF_CUBE_FRAMES']), scene_limit=LIMIT,
+                  visible=env['WF_CUBE_VISIBLE']=='1',
+                  kcd_inputs=profiles != (BALANCED,), quality=profiles == QUALITY_PROFILES,
                   profiles=profiles, dxgi_source=str(app.DXGI), live_start=LIVE_START, diagnostics=DIAGNOSTICS)
     (run / 'check.json').write_text(json.dumps(record, indent=2) + '\n')
     return wrapped
@@ -135,7 +136,8 @@ def run_smoke(run, cfg, dry, profiles):
         (prefix / 'dosdevices/z:').symlink_to('/')
         validate(run, cfg, fx, env, profiles)
         sizes = ', '.join(f'{w}x{h}' for _, w, h in profiles)
-        print(f"Dry run: {EXE} frames={env['WF_CUBE_FRAMES']} hidden, {LIMIT}s, {sizes} -> 3440x1440. No Wine started.")
+        visibility='visible' if env['WF_CUBE_VISIBLE']=='1' else 'hidden'
+        print(f"Dry run: {EXE} frames={env['WF_CUBE_FRAMES']} {visibility}, {LIMIT}s, {sizes} -> 3440x1440. No Wine started.")
         return
     wine, server = (cfg['runtime'] / 'bin' / name for name in ('wine', 'wineserver'))
     need(env['WINEPREFIX'] == str(prefix) and prefix.parent == run and not prefix.exists(), 'invalid prefix')
@@ -163,7 +165,20 @@ def rows(path, total):
     return data
 
 
-def verify(run, kcd=False, quality=False):
+def reference316(record, game):
+    need(record['environment']['METAL_FG401_GAME']=='0' and not record.get('live_start')
+         and not record.get('diagnostics') and record['profiles']==[list(KCD_PROFILES[0])],
+         'expected fixed Performance 3.1.6 reference')
+    for line in ('FG_GAME_SWAPCHAIN attached=1 output=3440x1440', 'FG_SCHEDULING async=1',
+                 'FG_INITIAL_PROVIDER active=f600000000c01006 legacy=f600000000c01006'):
+        need([s for s in game.splitlines() if s.startswith(line.split()[0]+' ')]==[line],
+             'wrong 3.1.6 reference marker '+line)
+    need(game.count('provider=3.1.6 generation=amd input=legacy_no_world_camera')==1
+         and 'FG401_VERIFIED' not in game and 'FG401_ARCHIVE' not in game
+         and 'FG_GAME_FATAL' not in game, 'unexpected FG provider in reference')
+
+
+def verify(run, kcd=False, quality=False, *, fg316=False):
     record = json.loads((run / 'check.json').read_text())
     need(not kcd or record.get('kcd_inputs'), 'run was not prepared with --kcd-inputs')
     need(not quality or record.get('quality'), 'run was not prepared with --quality')
@@ -174,26 +189,29 @@ def verify(run, kcd=False, quality=False):
     total = COUNT * len(profiles)
     need(record['frames'] == total, 'wrong recorded frame count')
     game = (run / 'game.log').read_text(errors='replace')
-    trace = (run / 'dxgi.log').read_text(errors='replace')
+    if fg316:
+        reference316(record, game)
+    trace = (run / 'dxgi.log').read_text(errors='replace') if not fg316 or (run / 'dxgi.log').exists() else ''
     need(' ERROR ' not in trace and 'FG_GAME_FALLBACK' not in game and 'FAIL direct_ffx_cube' not in game,
          'runtime failure, inspect dxgi.log and game.log')
-    for marker in ('SWAP_READY sdk=1 queue=1', f'display=3440x1440 render={profiles[0][1]}x{profiles[0][2]}',
-                   'camera=static-test', 'CONTEXT version=4.0.1 id=f600000081000001',
-                   'shaders=78', 'mode=fast', 'hudless=1'):
-        need(marker in trace, 'missing DXGI evidence ' + marker)
     skipped=0
-    if record.get('live_start'):
-        m=re.findall(r'CONTEXT .*? skipped=(\d+)',trace)
-        need(len(m)==1 and 'test_wait=0' in trace and 'WARM_READY' in trace, 'missing startup evidence')
-        skipped=int(m[0])
-        need(0<=skipped<total-5 and (skipped==0 or 'WARM_PENDING action=present_original' in trace),
-             'incomplete async handoff')
-    if record.get('diagnostics'):
-        need('CAMERA installed=1' in trace and 'CAMERA frame=' in trace and 'TRIPLET status=saved' in trace,
-             'missing camera observer or triplet')
-    done = re.findall(r' DONE sequence=(\d+) frame=(\d+) metal=182 dx12=9 shared=1 ', trace)
-    samples = [*range(1, 6), *range(60, total-skipped+1, 60)]
-    need(done == [(str(n), str(n-1)) for n in samples], f'incomplete fast graph samples {done}')
+    if not fg316:
+        for marker in ('SWAP_READY sdk=1 queue=1', f'display=3440x1440 render={profiles[0][1]}x{profiles[0][2]}',
+                       'camera=static-test', 'CONTEXT version=4.0.1 id=f600000081000001',
+                       'shaders=78', 'mode=fast', 'hudless=1'):
+            need(marker in trace, 'missing DXGI evidence ' + marker)
+        if record.get('live_start'):
+            m=re.findall(r'CONTEXT .*? skipped=(\d+)',trace)
+            need(len(m)==1 and 'test_wait=0' in trace and 'WARM_READY' in trace, 'missing startup evidence')
+            skipped=int(m[0])
+            need(0<=skipped<total-5 and (skipped==0 or 'WARM_PENDING action=present_original' in trace),
+                 'incomplete async handoff')
+        if record.get('diagnostics'):
+            need('CAMERA installed=1' in trace and 'CAMERA frame=' in trace and 'TRIPLET status=saved' in trace,
+                 'missing camera observer or triplet')
+        done = re.findall(r' DONE sequence=(\d+) frame=(\d+) metal=182 dx12=9 shared=1 ', trace)
+        samples = [*range(1, 6), *range(60, total-skipped+1, 60)]
+        need(done == [(str(n), str(n-1)) for n in samples], f'incomplete fast graph samples {done}')
     for marker in ('FG_QUEUE_OBSERVER owner=dxgi mode=amd', 'FG_QUEUE_OBSERVER bound=metal_fsr4',
                    'HUD_BOUNDARY_PROBE_BEGIN layout=separate-list explicit=0',
                    'BACKEND_START hr=00000000 count=0', f'PASS direct_ffx_cube frames={total} captures=0 ',
@@ -215,7 +233,8 @@ def verify(run, kcd=False, quality=False):
         if kcd:
             camera = 'near=0.05 far=8000 fov=0.857033 scale=0'
             received = f' INPUT calls={phase*COUNT+1} display=3440x1440 render={width}x{height} flags=8 {camera}\n'
-            need(trace.count(received) == 1, f'wrong DXGI input at start of {name}')
+            if not fg316:
+                need(trace.count(received) == 1, f'wrong DXGI input at start of {name}')
             actual = [line for line in segment.splitlines() if line.startswith('KCD_INPUTS ')]
             expected = [f'KCD_INPUTS frame={i} render={width}x{height} {camera}'
                         for i in range(COUNT)]
@@ -228,10 +247,11 @@ def verify(run, kcd=False, quality=False):
         need((int(frame['reset']), int(frame['context_creates']), int(frame['context_destroys']),
               int(frame['generated_callbacks'])) == (int(local == 0), phase+1, phase, max(0,i+1-skipped)),
              f'wrong context transition or FG callbacks at frame {i}')
+    provider='amd316' if fg316 else 'amd401'
     previous = -1
     for i, row in enumerate(rows(run / 'cadence.csv', total)):
         _, width, height = profiles[i // COUNT]
-        need(row['mode'] == ('idle' if i<skipped else 'amd401') and
+        need(row['mode'] == ('idle' if i<skipped else provider) and
              [int(row[k]) for k in ('width', 'height', 'render_width', 'render_height')] == [3440, 1440, width, height],
              f'wrong provider or resolution at frame {i}')
         need(int(row['game_ok']) == i+1 and all(int(row[key]) == max(0,i+1-skipped) for key in ('captured', 'queue_copies')) and
@@ -239,7 +259,8 @@ def verify(run, kcd=False, quality=False):
              int(row['generated']) == max(0,i+1-skipped) and int(row['time_us']) > previous,
              f'capture, generation or timing mismatch at frame {i}')
         previous = int(row['time_us'])
-    print(f'Verified FG 4.0.1 fast, {len(profiles)} profile(s), {total} inputs, {2*total-skipped} DXGI presents, {skipped} during warmup. '
+    label='3.1.6' if fg316 else '4.0.1 fast'
+    print(f'Verified FG {label}, {len(profiles)} profile(s), {total} inputs, {2*total-skipped} DXGI presents, {skipped} during warmup. '
           f'Apple HUD log records: {game.count("metal-HUD: ")}.')
 
 

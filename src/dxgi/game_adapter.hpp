@@ -60,12 +60,17 @@ public:
  const bool amdQueueCapture=wfFgQueueMode::amdBoundaryRequested();
 #ifdef WF_FG401_GAME
  const bool test401=wfGame401::requested();
+ const bool paceInput=test401&&wfGame401::inputPacingSelected();
+ wfGame401::InputPacing inputPacing;
  wfGame401::Startup startup401;
+ wfGame401::ResetWindow resetWindow;
+ unsigned heldFrames=0;
  UINT actualWidth=0,actualHeight=0;
 #endif
  void prepareGame(ffxDispatchDescFrameGenerationPrepareV2 input,bool enabled,FfxApiResource clean={}){
 #ifdef WF_FG401_GAME
   if(test401){
+   if(input.reset||!enabled)inputPacing.cut();
    wfGame401::prepare(fg,input,enabled,clean);
    if(enabled)wfCamera401::prepared(queue,fg.frames-1);
    return;
@@ -205,6 +210,9 @@ public:
   prepared=false;
  }
  void resetContext(){
+#ifdef WF_FG401_GAME
+  resetWindow={};heldFrames=0;
+#endif
   capturedScene.store(nullptr,std::memory_order_release);
   disable();fg.drain();idle();releaseHudless();
   if(fg.context){
@@ -277,6 +285,22 @@ public:
    if(fg.context&&(mapped!=contextFlags || actualWidth>fg.maxRenderW || actualHeight>fg.maxRenderH)){
     disable();return false;
    }
+   // The upscaler has already run. Bypass only interpolation, before
+   // scheduling any HUD-less copy. disable() drains on the transition,
+   // and the next enabled prepare resets both SDK history and generation.
+   if(resetWindow.originalOnly(in.reset)){
+    capturedScene.store(nullptr,std::memory_order_release);
+    disable();
+    if(++heldFrames==1 || heldFrames%120==0)
+     wfGame401::log("HISTORY action=original held=%u reset=%u fov=%g generated=%u",
+        heldFrames,unsigned(in.reset),in.cameraFovAngleVertical,fg.generatedCallbacks.load());
+    return false;
+   }
+   if(heldFrames){
+    wfGame401::log("HISTORY action=resume held=%u fov=%g generated=%u",
+       heldFrames,in.cameraFovAngleVertical,fg.generatedCallbacks.load());
+    heldFrames=0;
+   }
    if((sizeChanged||in.reset) && fg.context){
     fg.drain();
     startup401.retire();
@@ -329,7 +353,7 @@ public:
  }
  HRESULT present(UINT interval,UINT flags,const DXGI_PRESENT_PARAMETERS* params){
   auto begin=!(flags&DXGI_PRESENT_TEST)&&FrameGenerationBridge::Timing::enabled()?FrameGenerationBridge::Timing::now():0;
-  std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;
+  std::unique_lock<std::recursive_mutex> l(mutex);SdkScope scope;
   if(flags&DXGI_PRESENT_TEST)return params?inner->Present1(interval,flags,params):inner->Present(interval,flags);
   FrameGenerationBridge::TimingScope timing(presentTiming,fg,params?"game_present1":"game_present",begin);
   try {
@@ -344,6 +368,9 @@ public:
 #ifdef WF_FG401_CUBE_TIMING
    const auto beforePresent=wfGame401::bench::us();
 #endif
+#ifdef WF_FG401_GAME
+   const bool pacedPair=prepared && !heldFrames && !(flags&DXGI_PRESENT_DO_NOT_WAIT);
+#endif
    if(!prepared)disable();auto hr=params?inner->Present1(interval,flags,params):fg.presentFrame(interval,flags);prepared=false;timing.error=FAILED(hr);
 #ifdef WF_FG401_CUBE_TIMING
    if(test401)wfGame401::log("BENCH_PRESENT mode=%u tid=%lu begin=%llu end=%llu",
@@ -354,10 +381,22 @@ public:
    UINT renderWidth=fg.maxRenderW,renderHeight=fg.maxRenderH;
 #ifdef WF_FG401_GAME
    if(test401){renderWidth=actualWidth;renderHeight=actualHeight;}
+   if(test401&&heldFrames)mode="original401";
 #endif
    counters.sample(inner,hr,mode,desc.Width,desc.Height,renderWidth,renderHeight,
                    fg.generatedCallbacks.load(),fg.callbackFailures.load(),hudlessCaptures,missingHudlessReports);
    if(wfHudTrace::installed.load(std::memory_order_acquire))wfHudTrace::present(this,missed,captured,hr,fg.generatedCallbacks.load(),fg.callbackFailures.load());
+#endif
+#ifdef WF_FG401_GAME
+   if(paceInput){
+    auto plan=inputPacing.submit(wfGame401::inputUs(),fg.generatedCallbacks.load(),hr==S_OK,pacedPair);
+    if(plan.limit>plan.start){
+     const auto id=inputPacing.submitted;
+     Microsoft::WRL::ComPtr<IDXGISwapChain4> chain=inner;
+     l.unlock();
+     wfGame401::waitForInput(chain.Get(),plan,id);
+    }
+   }
 #endif
    return hr;}catch(const std::exception& e){
 #ifdef WF_FG401_GAME
@@ -512,6 +551,7 @@ static bool createSwap(IDXGIFactory* factory,IUnknown* device,HWND hwnd,const DX
 #ifdef WF_FG401_GAME
   if(obj->test401){
    wfGame401::diagnostics();
+   if(obj->paceInput)wfGame401::log("INPUT_POLICY enabled=1 fraction=39 cap_us=16000");
    wfCamera401::install(obj->device,obj->queue,wfGame401::log);
    obj->startup401.begin<SdkScope>(obj->fg,obj->device,*desc);
 #ifdef WF_FG401_CUBE_TIMING

@@ -14,6 +14,9 @@ inline void need(bool ok,const char* s){FrameGenerationBridge::need(ok,s);}
 inline void check(HRESULT hr,const char* s){FrameGenerationBridge::check(hr,s);}
 #include "../tail/live.hpp"
 #include "triplet.hpp"
+#include "ui_reference.hpp"
+#include "input_wait.hpp"
+#include "reset_window.hpp"
 #ifdef WF_FG401_ASYNC
 #include "async_mode.hpp"
 #endif
@@ -79,6 +82,7 @@ inline void diagnostics(){
 #endif
 namespace wfGame401 {
 struct Prepared {
+    ID3D12Resource* clean=nullptr; // owned by Swap through the SDK drain
     bool reset=false;
     uint64_t id=UINT64_MAX;
     FgGroupList::Trace trace{};
@@ -89,6 +93,7 @@ struct Prepared {
 struct Session {
     TailTrial trial;
     Triplet triplet;
+    UiReference ui;
 #if defined(WF_FG401_CUBE_TIMING) || defined(WF_FG401_ASYNC)
     bench::Worker worker;
 #endif
@@ -102,6 +107,7 @@ inline std::atomic<Session*> live{nullptr};
 constexpr unsigned maxWidth=2293,maxHeight=960;
 inline bool compatible(const DXGI_SWAP_CHAIN_DESC1& d,const ffxDispatchDescUpscale& in,UINT flags){
     static unsigned calls=0,previousWidth=0,previousHeight=0;
+    static float lastFov=0;
     auto* s=live.load(std::memory_order_acquire);
     if(s&&s->failed.load())return false;
 #if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
@@ -112,6 +118,13 @@ inline bool compatible(const DXGI_SWAP_CHAIN_DESC1& d,const ffxDispatchDescUpsca
             calls,d.Width,d.Height,in.renderSize.width,in.renderSize.height,flags,in.cameraNear,in.cameraFar,
             in.cameraFovAngleVertical,in.viewSpaceToMetersFactor);
     previousWidth=in.renderSize.width;previousHeight=in.renderSize.height;
+    // KCD_LITE also resets on exposure/extent changes. Record the actual
+    // request separately so projection changes can be matched to the cut.
+    if(in.reset || lastFov!=in.cameraFovAngleVertical)
+        log("VIEW calls=%u reset=%u fov=%.8g pre_exposure=%g jitter=%g,%g dt_ms=%g",
+            calls,unsigned(in.reset),in.cameraFovAngleVertical,in.preExposure,
+            in.jitterOffset.x,in.jitterOffset.y,in.frameTimeDelta);
+    lastFov=in.cameraFovAngleVertical;
     const bool known=(previousWidth==maxWidth&&previousHeight==maxHeight)||
                      (previousWidth==2024&&previousHeight==847)||
                      (previousWidth==1720&&previousHeight==720)||(previousWidth==1146&&previousHeight==480);
@@ -159,6 +172,10 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
         f=TailTrial::Frame{};
         f.trace=record.trace;
         record.id=UINT64_MAX;
+        // The swapchain does not see the game's upscale descriptor. Carry
+        // the matching PrepareV2 cut through to Generate, including resume.
+        fg.reset=fg.reset || record.reset;
+        s->ui.record(t.device,cmd,fg,record.clean);
         TailTrial::List proxy(cmd,t,f);
         fg.commandList=static_cast<ID3D12GraphicsCommandList*>(&proxy);
         auto rc=s->dispatch(ctx,&fg.header);
@@ -168,7 +185,7 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
             t.sequence+1,fg.frameID,record.begin,entry,bench::us());
         if(bench::mode.load()==bench::Exact && fg.frameID>=bench::snapshotAt())
 #endif
-        s->triplet.record(t.device,t.split->tail,fg,record.reset);
+        s->triplet.record(t.device,t.split->tail,fg,record.reset,record.clean);
         s->submission=fg.frameID;
         t.pending.store(cmd,std::memory_order_release);
         return rc;
@@ -271,6 +288,7 @@ struct Startup {
         state->bridge=&fg;
         const auto start=Clock::now();
         log("START output=%ux%u maximum=%ux%u camera=static-test",d.Width,d.Height,maxWidth,maxHeight);
+        state->ui.init(device,d);
         need(metalFgShaderCache::prepare(device),"AMD shader cache");
         state->trial.init(device,"fast",false,true);
         wchar_t module[4096]{};
@@ -353,7 +371,17 @@ inline void prepare(FrameGenerationBridge& fg,ffxDispatchDescFrameGenerationPrep
         pre.cameraRight[0]=pre.cameraUp[1]=pre.cameraForward[2]=1;
     }
     FgCapture176::ProviderScope scope;
-    fg.prepare(pre,enabled,nullptr,nullptr,clean);
+    auto reference=clean;
+    if(enabled&&s->ui.enabled){
+        need(clean.state==FFX_API_RESOURCE_STATE_COMPUTE_READ,"UI reference input state");
+        reference=ffxApiGetResourceDX12(s->ui.slots[fg.frames%2].image.Get(),FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    }
+    fg.prepare(pre,enabled,nullptr,nullptr,reference);
+    if(enabled){
+        auto& r=s->prepared[(fg.frames-1)%s->prepared.size()];
+        if(r.id==fg.frames-1 && clean.state==FFX_API_RESOURCE_STATE_COMPUTE_READ)
+            r.clean=static_cast<ID3D12Resource*>(clean.resource);
+    }
     if(enabled&&(fg.frames<5||fg.frames%120==0))
         log("PREPARE id=%u camera=static-test hudless=1 shaders=%u",fg.frames-1,metalFgShaderCache::replaced.load());
 }

@@ -43,6 +43,23 @@ class TripletTests(unittest.TestCase):
             self.assertEqual(report['identical_rgb'], [])
             self.assertEqual(report['all_black'], [])
 
+    def test_pre_ui_pair(self):
+        self.assertIsNone(triplet.verify(self.folder)['pre_ui_changed_rgb_pixels'])
+        for key in ('previous','current'):
+            raw = struct.pack('<2I', 1, 2)
+            path = self.folder / ('clean_' + key + '.raw')
+            path.write_bytes(raw)
+            self.metadata['clean_' + key + '_sha256'] = hashlib.sha256(raw).hexdigest()
+            self.manifest.write_text(json.dumps(self.metadata))
+            if key == 'previous':
+                with self.assertRaisesRegex(ValueError, 'incomplete pre-UI'):
+                    triplet.verify(self.folder)
+        self.assertEqual(triplet.verify(self.folder)['pre_ui_changed_rgb_pixels'],
+                         {'previous': 0, 'current': 1})
+        path.write_bytes(struct.pack('<2I', 2, 1))
+        with self.assertRaisesRegex(ValueError, 'SHA-256'):
+            triplet.verify(self.folder)
+
     def test_rgb10_ignores_only_two_alpha_bits(self):
         self.fixture(24, [(1, 2), (0xc0000000, 0), (0x20000001, 2)])
         report = triplet.verify(self.folder)

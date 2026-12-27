@@ -44,6 +44,18 @@ work in FG took **14.37 ms** within a **21.42 ms** median from FG submission
 to completion. Upscaling and FG overlap. Adding these times would overstate
 the cost per frame. See the [measurement code](experimental/fg401/game/measure.py).
 
+### KCD2 with HUD correction
+
+The tested configuration combines FSR 4.1.2 Lite (`FSR4L-i8`), asynchronous
+AMD FG 4.0.1, the [pre-UI correction](experimental/fg401/game/ui_reference.hpp)
+and normal AMD pacing. The additional wait at the end of Present is off.
+On the M4 Pro, a 30.23 s Performance interval produced 885 originals and
+885 intermediate frames. DXGI measured 58.56 outputs/s and the Apple HUD
+measured 58.59 FPS with 96.7% coverage. In a separate 7.12 s turn the
+counts were 209 + 209, with 58.70 outputs/s and 58.69 FPS on the HUD.
+Both intervals had a median HUD interval of 16.67 ms and a 95th percentile
+of 22.22 ms. These are short samples and do not measure input latency.
+
 ## Known issues
 
 - **Mouse stutter during longer sessions.** Camera movement can become uneven
@@ -52,14 +64,17 @@ the cost per frame. See the [measurement code](experimental/fg401/game/measure.p
   the median interval between game `Present` returns fell from 37.0 to 34.6 ms.
   The 95th percentile fell from 42.3 to 35.6 ms and the longest gap from
   55.4 to 37.9 ms. These timings do not measure mouse-to-display latency.
-- **Map zoom and history resets.** The map can appear to pulse. One transition
-  included 178 consecutive upscaler history resets. A later transition was
-  used for the timing comparison above. We have yet to establish whether the
-  resets explain either symptom.
-- **Dark outlines and ghosting.** Fast camera turns can leave trails along
-  object edges. FG still receives a fixed camera basis in `static-test` mode.
-  We need to locate the first affected frame before attributing the artifacts
-  to the camera, sharpening or interpolation.
+- **Map zoom and history resets.** KCD2 can repeatedly invalidate camera
+  history while the map is open. The 4.0.1 proxy now pauses interpolation
+  during bursts and keeps upscaling the original frames. The player reported
+  stable zoom on two visits, including after a manual zoom. The proxy still
+  switched back to FG four times during the first visit and 16 times during
+  the second. The original cause of the zoom is still unconfirmed.
+- **Dark outlines and ghosting.** The player reported that the black speckles
+  disappeared with HUD correction. A tower still showed a double edge in an
+  intermediate frame. Camera vectors remain fixed in `static-test` mode.
+  The player also reported more input delay when looking at crowds in town.
+  The game does not log the point when it samples the mouse.
 - **HUD and game compatibility.** The capture depends on how the game submits
   its UI. The test scene preserved the HUD panel's RGB values, but the
   generated frame's alpha differed from both originals. Its effect on final
@@ -72,9 +87,9 @@ the cost per frame. See the [measurement code](experimental/fg401/game/measure.p
 1. **Reproduce the slowdown.** Record input, field of view, reset reasons,
    FG completion and presentation times through a long session. Compare
    opening the map with staying in the same scene for the same duration.
-2. **Trace the outlines.** Compare FG off and on during the same camera turn.
-   Inspect an original, the generated frame and the next original. Validate
-   the game's camera vectors against the matching frame and check HUD alpha.
+2. **Trace residual ghosting.** Validate the game's camera vectors against
+   the matching frame and check newly exposed background at object edges.
+   Keep the HUD correction constant when comparing camera inputs.
 3. **Improve response and frame pacing.** Profile queue waits while upscaling
    and FG overlap. Target a sustained 30–35 original FPS on the test M4 Pro
    and track frame-time spikes and input latency alongside output FPS.
@@ -148,6 +163,13 @@ mkdir -p .local/fg401/async-check
 WF_FG401_ASYNC_BUILD=1 sh experimental/fg401/game/build.sh .local/fg401/async-check/game.dll
 ```
 
+With the same inputs, run `python3 -B experimental/fsr412/map_reset.py` to
+check two reset bursts in a hidden Cube scene. The test checks the size of
+the object in sampled originals, FG suspension and recovery, and DXGI counts.
+In game logs, `VIEW` records camera resets requested by the game. A native
+`KCD_LITE` reset can also follow a change of exposure or render size.
+`original401` in `cadence.csv` marks the intentional pause in interpolation.
+
 Set `WF_KCD_BOTTLE` to the Wine prefix containing Windows Steam and KCD2.
 Start with that Steam client closed. Use a new run name for each session.
 `dry` checks staging without starting Wine. The hidden `probe` tests four
@@ -164,6 +186,31 @@ python3 -B "$m/kcd.py" steam "$run"
 # Wait for Steam to sign in before requesting the game.
 python3 -B "$m/kcd.py" game "$run"
 ```
+
+For the KCD2 HUD correction, use a separate build and verification record.
+The session remembers the choice made at `check`. The two launch commands
+inherit it. These commands start a fresh test with Windows Steam closed.
+
+```sh
+m=experimental/fsr412
+run=k412ui
+WF_FG401_ASYNC_BUILD=1 sh experimental/fg401/game/build.sh .local/fg401/async-check/game-ui.dll
+python3 -B "$m/kcd.py" probe "$run" --ui-correction
+python3 -B "$m/kcd.py" check "$run" --ui-correction
+python3 -B "$m/kcd.py" steam "$run"
+# After Steam has signed in
+python3 -B "$m/kcd.py" game "$run"
+```
+
+This probe checks 80 inputs, 160 presentations, a five-image capture and
+the active FG provider. Check `UI_REFERENCE recorded=` in the game's DXGI
+log. The [replay script](experimental/fsr412/edge_replay.py) accepts a capture
+folder with the two original colors, both pre-UI surfaces, the intermediate
+frame and `triplet.json`. It checks input hashes on both sides of the HUD
+draw. Cube supplies its own depth and motion vectors. The wall crop at
+(1840, 160), size 400 × 250, went from 99 new dark centers to zero under
+the [edge test](experimental/fg401/game/inspect_edges.py). Low-contrast
+overlays can still be mistaken for scene pixels.
 
 Load a save, select AMD FSR Performance at 3440 × 1440, set sharpness to
 0.7 and close the menu. After at least a minute of steady gameplay, look for
@@ -183,8 +230,47 @@ full test suites also require translated shaders and saved local captures.
 ```sh
 (cd experimental/fsr412 && python3 -B -m unittest test_provider_version test_lite.ParserTests)
 python3 -B -m unittest discover -s experimental/fg401/game/fixture
+(cd experimental/fg401/game/perf && python3 -B -m unittest test_lead test_latency)
 python3 -B -m unittest discover -s experimental/fg401/game -p test_measure.py
 ```
+
+#### Cube mouse response
+
+The [input test](experimental/fg401/game/perf/lead.py) runs without Steam.
+Use a fresh name for each run. These commands keep Performance at 1720 × 720
+with 3440 × 1440 output, 48 cloud steps and the default AMD pacing.
+
+```sh
+p=experimental/fg401/game/perf/lead.py
+python3 -B "$p" reference1 A1HLMMLH1A 52 --fixed --fg316
+python3 -B "$p" current1 A1HLMMLH1A 52 --fixed
+python3 -B "$p" current2 A1HLMMLH1A 52 --fixed
+python3 -B "$p" reference2 A1HLMMLH1A 52 --fixed --fg316
+python3 -B "$p" mouseTest A1HLMMLH1A 84 --mouse
+```
+
+In the visible test, move the pointer horizontally inside the image and
+pause briefly between movements until the window closes. The test records
+the latest horizontal position and message time sampled by each frame.
+In `lead.json`, `move` measures milliseconds from that message to the DXGI
+counter increment for the corresponding original frame. This excludes the
+sensor, input delivery before Cube and panel scanout. `lead` counts pending
+outputs at camera sampling. `post` counts them just after Present.
+
+`A` keeps the original order. `G` and `D` wait for at most one or two pending
+outputs before starting the scene. `1` and `2` apply the same limits after
+rendering the camera-independent sky, then wait for the scene and HUD
+together. `R` and `S` additionally call Present before the final HUD wait.
+`H` uses that order with one pending output and keeps the sky in the scene.
+`L` and `M` use the same path but allow two pending outputs after 32% or
+39% of the previous frame period has elapsed. The GPU fence still guards
+reuse of the command allocators. These options affect Cube only.
+
+`--fg316` selects the original AMD 3.1.6 generator for a hidden control
+run. The upscaler stays at 4.1.2 Lite. The test checks the active provider,
+pre-HUD capture, generation and presentation counts in each run. For each
+mode, pool the central samples of each block, skipping the first eight and
+last two inputs. The earlier and later blocks help expose changes in load.
 
 ## Standard build (4.0.2)
 

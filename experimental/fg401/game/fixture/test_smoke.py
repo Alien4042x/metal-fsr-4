@@ -58,6 +58,20 @@ def fixture(root):
 
 
 class SmokeTests(unittest.TestCase):
+    def test_strict_reference316(self):
+        record = dict(environment={'METAL_FG401_GAME': '0'}, profiles=[list(PROFILES[0])])
+        game = ('FG_GAME_SWAPCHAIN attached=1 output=3440x1440\nFG_SCHEDULING async=1\n'
+                'FG_INITIAL_PROVIDER active=f600000000c01006 legacy=f600000000c01006\n'
+                'FG_GAME_CONTEXT output=3440x1440 render=1720x720 flags=8 '
+                'provider=3.1.6 generation=amd input=legacy_no_world_camera\n')
+        smoke.reference316(record, game)
+        for bad in (game+game, '', game.replace('async=1', 'async=0'), game+'FG401_VERIFIED',
+                    game.replace('active=f600000000c01006', 'active=f600000081000001')):
+            with self.assertRaises(ValueError):
+                smoke.reference316(record, bad)
+        with self.assertRaises(ValueError):
+            smoke.reference316(dict(record, environment={'METAL_FG401_GAME': '1'}), game)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='test-smoke-')
         self.addCleanup(tmp.cleanup)

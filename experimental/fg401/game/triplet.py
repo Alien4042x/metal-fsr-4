@@ -58,12 +58,23 @@ def read_rgb(folder, name, data):
 def verify(folder):
     data = read_metadata(folder)
     rgb = {name: read_rgb(folder, name, data) for name in FRAMES}
+    # Older captures have only the three presented images. New captures
+    # may provide both pre-UI inputs. Never compare a partial pair.
+    clean = {}
+    for frame in ('previous', 'current'):
+        name = 'clean_' + frame
+        if data.get(name + '_sha256') or (folder / (name + '.raw')).exists():
+            clean[frame] = read_rgb(folder, name, data)
+    check(len(clean) != 1, 'incomplete pre-UI pair')
+    ui_delta = {k: int(np.count_nonzero(np.any(rgb[k] != image, axis=1)))
+                for k, image in clean.items()}
     black = {name: np.all(image == 0, axis=1) for name, image in rgb.items()}
     pairs = [('previous', 'current'), ('previous', 'generated'), ('generated', 'current')]
     changed = {a + '_to_' + b: int(np.count_nonzero(np.any(rgb[a] != rgb[b], axis=1))) for a, b in pairs}
     # Same screen coordinates only. These counts do not account for motion or occlusion.
     new_black = black['generated'] & ~black['previous'] & ~black['current']
-    return dict(metadata=data, black_pixels={k: int(x.sum()) for k, x in black.items()},
+    return dict(metadata=data, pre_ui_changed_rgb_pixels=ui_delta or None,
+                black_pixels={k: int(x.sum()) for k, x in black.items()},
                 black_only_in_generated=int(new_black.sum()), changed_rgb_pixels=changed,
                 all_black=[k for k, x in black.items() if x.all()],
                 identical_rgb=[pair for pair, count in changed.items() if count == 0])
