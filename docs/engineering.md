@@ -1,6 +1,6 @@
 # Metal FSR 4 engineering notes
 
-[Project overview](../README.md) · [KCD2 results](#sdk-240-in-kcd2) · [Known issues](#known-issues) · [Roadmap](#roadmap) · [SDK tests](#sdk-240-in-cube) · [Standard build](#standard-build-402)
+[Project overview](../README.md) · [KCD2 results](#sdk-240-in-kcd2) · [Known issues](#known-issues) · [Verified fixes](#fixes-verified-in-kcd2) · [Roadmap](#roadmap) · [SDK tests](#sdk-240-in-cube) · [Standard build](#standard-build-402)
 
 Run shell commands from the repository root. Older measurements retain their
 original model, provider and pacing settings for comparison.
@@ -100,60 +100,54 @@ counts were 209 + 209, with 58.70 outputs/s and 58.69 FPS on the HUD.
 Both intervals had a median HUD interval of 16.67 ms and a 95th percentile
 of 22.22 ms. These are short samples and do not measure input latency.
 
+### Earlier map transition
+
+The player reported smoother motion after closing the map. Across 600
+originals on each side of one transition, the median interval between
+sampled game presentations fell from 37.0 to 34.6 ms, the 95th percentile
+from 42.3 to 35.6 ms and the longest gap from 55.4 to 37.9 ms. This single
+transition does not establish whether performance degrades over time.
+
 ## Known issues
 
-- **Camera buffer eviction in earlier builds.** In the SDK 2.4.0 game
-  trial with FG 4.0.2 and FSR 4.1.2 Lite, the camera observer reported
-  `upload_gap` when the current CBV had no matching upload buffer in its
-  cache. A 12.29 s Performance interval contained
-  578 originals, 189 generated frames and 122 interruptions. Apple HUD
-  averaged 60.92 FPS with a 33.34 ms 95th percentile across 552 measured
-  intervals. The stutter prevented a reliable mouse response comparison.
-  The [camera test](#kcd2-world-camera-and-input-pacing) now reproduces
-  and fixes one cause in Cube. The [game retest](#sdk-240-in-kcd2) recorded no further `upload_gap` errors.
-- **Mouse stutter during longer sessions.** Camera movement can become uneven
-  while the FPS counter stays high. The player reported smoother motion after
-  closing the map. Across 600 original frames on each side of one transition,
-  the median interval between sampled game presentations fell from 37.0 to 34.6 ms.
-  The 95th percentile fell from 42.3 to 35.6 ms and the longest gap from
-  55.4 to 37.9 ms. These timings do not measure mouse-to-display latency.
-- **Map zoom and history resets.** KCD2 can repeatedly invalidate camera
-  history while the map is open. The 4.0.1 proxy now pauses interpolation
-  during bursts and keeps upscaling the original frames. The player reported
-  stable zoom on two visits, including after a manual zoom. The proxy still
-  switched back to FG four times during the first visit and 16 times during
-  the second. The original cause of the zoom is still unconfirmed.
-- **Dark outlines and ghosting.** The player reported that the black speckles
-  disappeared with HUD correction. A tower still showed a double edge in an
-  intermediate frame. That run used the stationary `static-test` camera.
-  The player also reported more input delay when looking at crowds in town.
-  The game does not log the point when it samples the mouse.
-- **HUD and game compatibility.** The capture depends on how the game submits
-  its UI. The test scene preserved the HUD panel's RGB values, but the
-  generated frame's alpha differed from both originals. Its effect on final
-  composition is still unknown. Other games need separate validation.
-- **Slow first launch.** Compiling the FG pipelines took about a minute in
-  the initial cold test. The timing table excludes startup.
+- **Mouse delay in town.** The player still felt the camera trail the mouse
+  when turning and stopping near crowds. Motion was smoother in the
+  [FG 4.0.2 retest](#sdk-240-in-kcd2), but the delay remained. The game
+  does not log when it samples input, so the end-to-end delay is unknown.
+- **Frame rate and pacing under load.** In the town and walking samples,
+  KCD2 rendered 25–26 original frames per second. The Apple HUD reported
+  50–51 FPS with FG, below the 60 FPS target. Both samples had one
+  intermediate frame per original, yet a few intervals exceeded 33.33 ms.
+
+## Fixes verified in KCD2
+
+| Symptom | What changed | What the retest showed |
+| --- | --- | --- |
+| FG interruptions from `upload_gap` | [DXGI tracks the camera buffer again on `Map`](#kcd2-world-camera-and-input-pacing) when the game reuses a GPU address. | The Cube reproduction went from 16 to 24 intermediate frames for 24 originals. The [FG 4.0.2 game retest](#sdk-240-in-kcd2) logged no `upload_gap` errors and produced 618 intermediate frames for 618 originals during the walk. |
+| Repeated map zoom and falling FPS | The history guard pauses interpolation during repeated resets while upscaling continues. | With FG 4.0.1, the player confirmed stable zoom and FPS on two visits, including after a manual zoom. |
+| Black speckles along moving edges | The [pre-UI correction](#kcd2-with-hud-correction) accounts for local contrast changes when distinguishing scene pixels from the HUD. | With FG 4.0.1, the player confirmed the speckles disappeared during a fast turn. |
+
+The history guard can still pause FG. In the 4.0.2 session it held
+interpolation for 268 originals across three reset bursts. The log does
+not identify which screen was open during those bursts.
 
 ## Roadmap
 
-1. **Reproduce the slowdown.** Record input, field of view, reset reasons,
-   FG completion and presentation times through a long session. Compare
-   opening the map with staying in the same scene for the same duration.
-2. **Trace residual ghosting.** Validate the game's camera vectors against
-   the matching frame and check newly exposed background at object edges.
-   Keep the HUD correction constant when comparing camera inputs.
-3. **Improve response and frame pacing.** [Early recording in DXGI](#early-fg-recording-in-dxgi)
-   reduced typical Cube stop latency. The [overlap trial](#overlapping-metal-preparation-and-cube-rendering)
-   improved heavy-load throughput but widened the longest gaps. The
-   [adaptive DXGI test](#adaptive-dxgi-wakeup-in-cube) missed the 60 FPS goal.
-   Profile GPU work under sustained load before changing the launcher.
-   Reproduce the observed input delay in Cube and compare the age of the
-   original frame at presentation under equivalent GPU load.
-   Target 30–35 original FPS on the M4 Pro.
-4. **Simplify setup.** Package the verified loader and native build together,
-   add per-game and per-bottle selection for Lite, and test profile switches
-   and fallback to the game's provider in more titles.
+1. **Reduce input delay and sustain 60 FPS.** Compare frame age at
+   presentation under matching GPU load in [Cube](#early-fg-recording-in-dxgi)
+   and repeat the crowded town route in KCD2. Target 30–35 original FPS on
+   the M4 Pro without adding queued frames. Check longer sessions for
+   changes in response and frame spacing.
+2. **Check for visual regressions with FG 4.0.2.** Repeat manual map zoom
+   and fast turns with the live camera. One earlier `static-test` frame
+   showed a double edge on a tower. Check that edge separately from the
+   black speckles. Verify whether the observed HUD alpha difference affects
+   final composition. The test panel's RGB values matched the originals.
+3. **Check first launch and simplify setup.** Measure a cold start with the
+   current build. The initial pipeline compilation took about a minute in
+   an earlier build. Package the verified loader and native library together,
+   add per-game and per-bottle selection for Lite, and test camera capture,
+   HUD composition, profile switches and fallback in other games.
 
 ## Code layout
 
@@ -705,11 +699,15 @@ buffers have priority in the bounded upload cache.
 The [crowded Cube fixture](../experimental/fg402/camera_city.py) adds 300
 bindings per input. With `--rays` it also zeroes the projection and touches
 520 unrelated upload buffers after binding the camera. It verified 24
-originals, 24 generated frames and five sampled camera payloads. In KCD2
-the ray check admitted live views, but some lookups still missed. A miss
-after a generated frame disables FG. Switching FG off and on waits for
-pending presentations and resets history on reactivation. The duration
-of each wait was not measured.
+originals, 24 generated frames and five sampled camera payloads. Before
+the cached address fix below, the ray check admitted live views in KCD2,
+but the observer still lost track of some camera buffers. In a 12.29 s
+Performance sample, 578 originals yielded 189 intermediate frames and
+122 interruptions. Apple HUD averaged 60.92 FPS with a 33.34 ms 95th
+percentile across 552 measured intervals. A miss after a generated frame
+disables FG. Switching FG off and on waits for pending presentations and
+resets history on reactivation. The duration of each wait was not measured.
+The [game retest](#sdk-240-in-kcd2) recorded no further `upload_gap` errors.
 
 With the SDK 2.4.0 Cube artifacts and prepared Metal library available,
 run the isolated camera check with a fresh name.
