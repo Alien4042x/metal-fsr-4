@@ -1,11 +1,7 @@
 #pragma once
 #include "abi.hpp"
 #include "../capture176.hpp"
-#ifdef WF_FG401_GAME
-using DllNativeSplit = rife_d3d12::DllNativeSplit;
-#else
 #include "../../../src/bridge/dll_native_split.hpp"
-#endif
 #include "../../../src/bridge/wine_unix_dispatch.hpp"
 #include <winternl.h>
 #include <memory>

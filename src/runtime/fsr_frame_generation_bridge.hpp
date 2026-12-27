@@ -61,12 +61,8 @@ struct FrameGenerationBridge {
  uint64_t legacyProvider=0,mlProvider=0,activeProvider=0,failedProvider=0;
  bool mlCreationFailed=false;
  std::atomic<unsigned> realCallbacks{0},generatedCallbacks{0},callbackFailures{0},dispatchReports{0};
- FfxApiFrameGenerationDispatchFunc generationOverride=nullptr;
- void* generationOverrideUser=nullptr;
- bool allowMlProvider=true;
  bool requireAmd401=false;
  static constexpr uint64_t amd401Id=0xf600000081000001ull;
- void setGenerationOverride(FfxApiFrameGenerationDispatchFunc callback,void* user){generationOverride=callback;generationOverrideUser=user;allowMlProvider=callback==nullptr;}
  void openModule(const wchar_t* dllPath){
  std::lock_guard<std::recursive_mutex> lock(hostMutex);
  if(module)return;
@@ -111,14 +107,10 @@ struct FrameGenerationBridge {
  requireAmd401=strict401;
  if(!strict401)need(matches==1,"unique analytical3.1.6 provider");
  legacyProvider=selected;
- char requestedMode[32]{};
- const DWORD requestedLength=GetEnvironmentVariableA("METAL_FSR4_FG",requestedMode,sizeof(requestedMode));
- const bool initialMetalFx401=requestedLength>0&&requestedLength<sizeof(requestedMode)&&
-                              strcmp(requestedMode,"metalfx401")==0;
  if(strict401){
-  need(!initialMetalFx401&&!generationOverride&&mlProvider==amd401Id,"required AMD ML FG 4.0.1 unavailable");
+  need(mlProvider==amd401Id,"required AMD ML FG 4.0.1 unavailable");
   selected=mlProvider;
- }else if(initialMetalFx401){need(mlProvider!=0,"MetalFX 4.0.1 compatibility provider");selected=mlProvider;}
+ }
  ffxOverrideVersion version{};version.header.type=FFX_API_DESC_TYPE_OVERRIDE_VERSION;version.versionId=selected;
  ffxCreateContextDescFrameGenerationVersion abi{};abi.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION,&version.header};abi.version=FFX_FRAMEGENERATION_VERSION;
  ffxCreateBackendDX12Desc backend{};backend.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12,&abi.header};backend.device=device;
@@ -136,8 +128,8 @@ struct FrameGenerationBridge {
  legacyCameraSupported=actual.versionName&&strcmp(actual.versionName,"3.1.6")==0;
  activeProvider=selected;providerOptions=options;providerOptions.header.pNext=nullptr;
  providerDevice=device;providerDevice->AddRef();mlCreationFailed=false;failedProvider=0;standardCameraMode=-1;
- printf("FG_INITIAL_PROVIDER active=%llx legacy=%llx metalfx401=%u\n",
-        (unsigned long long)activeProvider,(unsigned long long)legacyProvider,unsigned(initialMetalFx401));
+ printf("FG_INITIAL_PROVIDER active=%llx legacy=%llx\n",
+        (unsigned long long)activeProvider,(unsigned long long)legacyProvider);
 
  }
  IDXGISwapChain4* makeSwap(HWND window,IDXGIFactory* factory,ID3D12CommandQueue* queue,DXGI_SWAP_CHAIN_DESC1* desc){
@@ -190,7 +182,7 @@ struct FrameGenerationBridge {
    need(cameraAvailable&&activeProvider==amd401Id,"AMD ML FG requires a valid world camera");
    return false;
   }
-  const uint64_t desired=cameraAvailable&&allowMlProvider&&mlProvider&&!mlCreationFailed?mlProvider:legacyProvider;
+  const uint64_t desired=cameraAvailable&&mlProvider&&!mlCreationFailed?mlProvider:legacyProvider;
   if(!desired||desired==activeProvider||desired==failedProvider)return false;
   need(providerDevice&&context&&swapContext,"FG provider switch initialized");
   drain();
@@ -247,9 +239,9 @@ struct FrameGenerationBridge {
    else if(!std::isfinite(pre.cameraFovAngleVertical)||pre.cameraFovAngleVertical<=0||pre.cameraFovAngleVertical>=3.141593f||!std::isfinite(pre.cameraNear)||!std::isfinite(pre.cameraFar)||!std::isfinite(pre.viewSpaceToMetersFactor)||pre.viewSpaceToMetersFactor<=0)fallbackReason="invalid_camera_projection";
    if(fallbackReason){enabled=false;if(fallbackMessages++<16)printf("FG_FALLBACK frame=%u reason=%s action=disable_fg_keep_upscaling\n",frames,fallbackReason);}
   }
-  if(requireAmd401)need(!fallbackReason&&!generationOverride&&activeProvider==amd401Id,"AMD ML FG dispatch requirements");
+  if(requireAmd401)need(!fallbackReason&&activeProvider==amd401Id,"AMD ML FG dispatch requirements");
   if(enabled!=enabledLast)drain();
-  ffxConfigureDescFrameGeneration cfg{};cfg.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;cfg.frameGenerationEnabled=enabled;cfg.swapChain=swap;cfg.frameGenerationCallback=generationOverride?generationOverride:generate;cfg.frameGenerationCallbackUserContext=generationOverride?generationOverrideUser:this;
+  ffxConfigureDescFrameGeneration cfg{};cfg.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;cfg.frameGenerationEnabled=enabled;cfg.swapChain=swap;cfg.frameGenerationCallback=generate;cfg.frameGenerationCallbackUserContext=this;
   // WineForge-Internal: fsr4/sdk-owned-ui-composition-v1.
   // A null present callback selects FidelityFX's built-in UI compositor. It
   // consumes a registered currentUI resource when the game provides one and
@@ -293,7 +285,7 @@ struct FrameGenerationBridge {
   need(!enabled||(input.commandList&&input.depth.resource&&input.motionVectors.resource&&input.renderSize.width&&input.renderSize.height),"FG legacy resources");
   if(enabled!=enabledLast)drain();
   legacySerial+=(input.reset||!enabledLast)?2:1;
-  ffxConfigureDescFrameGeneration cfg{};cfg.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;cfg.frameGenerationEnabled=enabled;cfg.swapChain=swap;cfg.frameGenerationCallback=generationOverride?generationOverride:generate;cfg.frameGenerationCallbackUserContext=generationOverride?generationOverrideUser:this;cfg.HUDLessColor=hudless;
+  ffxConfigureDescFrameGeneration cfg{};cfg.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;cfg.frameGenerationEnabled=enabled;cfg.swapChain=swap;cfg.frameGenerationCallback=generate;cfg.frameGenerationCallbackUserContext=this;cfg.HUDLessColor=hudless;
   // Keep presentation and UI composition in the SDK for the legacy path too.
   cfg.presentCallback=nullptr;cfg.presentCallbackUserContext=nullptr;cfg.generationRect={0,0,int(W),int(H)};cfg.frameID=legacySerial;cfg.allowAsyncWorkloads=asyncWorkloads;
   legacyConfig=cfg;auto rc=configure(&context,&cfg.header);need(rc==0,"FG legacy configure");

@@ -1,5 +1,6 @@
 #pragma once
-// WineForge-Internal: fsr4/shared-rife-queue-observer-v1.
+// DXGI owns a single ExecuteCommandLists hook. The upscaler and AMD FG
+// use separate continuations, with pre-UI capture ordered at submission.
 #include "../bridge/fg_queue_mode.hpp"
 #ifdef WF_FG401_GAME
 #include "../../experimental/fg401/game/dispatch.hpp"
@@ -10,12 +11,18 @@
 #include "hud_edge_capture.hpp"
 #endif
 
-namespace wfRifeQueue {
-using Split = rife_d3d12::DllNativeSplit;
+namespace wfFgQueue {
+#ifdef WF_FG401_GAME
+using Execute = DllNativeSplit::Execute;
+inline Execute& queueOriginal = DllNativeSplit::queueOriginal;
+#else
+using Execute = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*,UINT,ID3D12CommandList*const*);
+static Execute queueOriginal = nullptr;
+#endif
 static constexpr unsigned executeSlot = 10;
 static std::mutex installMutex;
 static void** observedTable = nullptr;
-static std::atomic<Split::Execute> upscaleObserver{nullptr};
+static std::atomic<Execute> upscaleObserver{nullptr};
 static const char* captureQueueBoundary(ID3D12CommandQueue*,const wfHudTrace::EdgePlan&);
 
 static void STDMETHODCALLTYPE downstreamExecute(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList*const* lists){
@@ -24,11 +31,15 @@ static void STDMETHODCALLTYPE downstreamExecute(ID3D12CommandQueue* queue,UINT c
     // the upscaler observer. Do not consult the DXGI split of another
     // queue while forwarding unrelated game or upscaler submissions.
     if(wfGame401::live.load(std::memory_order_acquire)){
-        Split::queueOriginal(queue,count,lists);
+        queueOriginal(queue,count,lists);
         return;
     }
 #endif
-    Split::execute(queue,count,lists);
+#ifdef WF_FG401_GAME
+    DllNativeSplit::execute(queue,count,lists);
+#else
+    queueOriginal(queue,count,lists);
+#endif
 }
 
 static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
@@ -61,9 +72,9 @@ static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3
         if (!status) {
             auto* before = capture->list(0);
             auto* after = capture->list(1);
-            Split::queueOriginal(queue,1,&before);
+            queueOriginal(queue,1,&before);
             downstream(queue,count,lists);
-            Split::queueOriginal(queue,1,&after);
+            queueOriginal(queue,1,&after);
             if (capture->finish(queue)) {
                 status = capture->savePair(wfHudTrace::edgePrefix) ? "saved_pair" : "write_failed";
             } else {
@@ -79,7 +90,7 @@ static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3
     downstream(queue,count,lists);
 }
 
-static bool pin(Split::Execute entry) {
+static bool pin(Execute entry) {
     HMODULE module = nullptr;
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                               reinterpret_cast<LPCWSTR>(entry), &module) != 0;
@@ -91,17 +102,17 @@ static bool install(ID3D12CommandQueue* queue) {
     auto** table = *reinterpret_cast<void***>(queue);
     auto* entry = reinterpret_cast<void*>(&execute);
     if (observedTable) return observedTable == table && table[executeSlot] == entry;
-    if (Split::queueOriginal || !pin(&execute)) return false;
+    if (queueOriginal || !pin(&execute)) return false;
     DWORD protection = 0;
     auto** slot = table + executeSlot;
     if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection)) return false;
-    Split::queueOriginal = reinterpret_cast<Split::Execute>(*slot);
+    queueOriginal = reinterpret_cast<Execute>(*slot);
     InterlockedExchangePointer(slot, entry);
     observedTable = table;
     DWORD unused = 0;
     if (!VirtualProtect(slot, sizeof(*slot), protection, &unused))
         std::fputs("FG_QUEUE_OBSERVER protection_restore_failed\n", stderr);
-    std::fprintf(stderr, "FG_QUEUE_OBSERVER owner=dxgi mode=%s\n", wfFgQueueMode::amdBoundaryRequested() ? "amd" : "rife");
+    std::fputs("FG_QUEUE_OBSERVER owner=dxgi mode=amd\n", stderr);
     return true;
 }
 
@@ -110,7 +121,7 @@ static bool ensure(ID3D12CommandQueue* queue) {
     return install(queue);
 }
 
-static bool bindUpscale(ID3D12CommandQueue* queue, Split::Execute upscale, Split::Execute* downstream) {
+static bool bindUpscale(ID3D12CommandQueue* queue, Execute upscale, Execute* downstream) {
     if (!queue || !upscale || !downstream) return false;
     std::lock_guard<std::mutex> lock(installMutex);
     const auto bound = upscaleObserver.load(std::memory_order_relaxed);

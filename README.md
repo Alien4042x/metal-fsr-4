@@ -3,9 +3,11 @@
 Metal FSR 4 runs AMD's neural upscaling shaders on Apple silicon through Wine
 and D3DMetal. The latest game test pairs **FSR Upscaling 4.1.2 Lite** with
 **AMD Frame Generation 4.0.1** in *Kingdom Come: Deliverance II* (KCD2).
-The upscaler runs the AMD `FSR4L-i8` model on Metal. AMD's frame generator
-works on the scene captured before the HUD is drawn. This path uses neither
-MetalFX nor RIFE.
+The upscaler runs AMD's `FSR4L-i8` model on Metal. The
+[DXGI queue observer](src/dxgi/fg_queue_observer.hpp) schedules a copy of the
+scene before the HUD is drawn. AMD's frame generator uses that clean scene.
+The [standalone upscaler test](experimental/fsr412/probe.mm) rejects a run
+if it detects the MetalFX framework.
 
 **Experimental source code.** The [KCD2 build](#testing-412-lite-in-kcd2)
 needs a matching loader, native library and local AMD assets. The
@@ -86,8 +88,8 @@ the cost per frame. See the [measurement code](experimental/fg401/game/measure.p
 - `src/bridge/`: D3D12 resource transfer, command forwarding and synchronization.
 - `src/dxgi/`: experimental presentation and frame-generation bridge.
 - `src/shaders/`: Metal shader sources.
-- `src/vendor/`: AMD SDK 2.3.0 Git submodule, a compatibility link for existing
-  include paths, and Streamline API headers. Their notices are in
+- `src/vendor/`: AMD SDK 2.3.0 Git submodule and a compatibility link for
+  existing include paths. Third-party notices are in
   `licenses/THIRD-PARTY-NOTICES.txt`.
 - [experimental/fsr412/](experimental/fsr412/): Lite model import, Metal matrix
   kernels, image comparisons and the KCD2 launcher.
@@ -131,7 +133,9 @@ The [game launcher](experimental/fsr412/kcd.py) also requires the local FG
 test environment under `.local/fg401/`. It uses `inputs.json`, 78 reference
 shaders, the 182 translated Metal passes for the `fast` configuration and a
 local `tail/game-fast-v1.metalarc` cache. The game test uses a private DXGI
-proxy and leaves the original game files in place.
+proxy and leaves the original game files in place. **Rebuild the loader and
+DXGI proxy together.** Both must use the `WfFgBindQueueObserver` interface
+for pre-HUD capture.
 
 With those inputs prepared, build the FG libraries in an inactive workspace.
 The following commands replace the local test binaries. Keep the matching
@@ -172,12 +176,13 @@ python3 -B experimental/fg401/game/measure.py ".local/hud-probe/kcd2-fg401/runs/
 
 ### Checks without a game
 
-These checks cover the provider version, synthetic shader inputs and
-measurement validation. They run without the private model assets. The
+These checks cover the provider version, synthetic shader inputs, queue
+binding and measurement validation. They run without the private model assets. The
 full test suites also require translated shaders and saved local captures.
 
 ```sh
 (cd experimental/fsr412 && python3 -B -m unittest test_provider_version test_lite.ParserTests)
+python3 -B -m unittest discover -s experimental/fg401/game/fixture
 python3 -B -m unittest discover -s experimental/fg401/game -p test_measure.py
 ```
 
@@ -252,8 +257,8 @@ The [isolated cube](experimental/fg401/probe.py) requests AMD provider
 `f600000081000001` through the versioned SDK API. It runs the original AMD
 frame generation dispatch with 78 translated matrix shaders on D3DMetal.
 The [test adapter](experimental/fg401/adapter.cpp) forwards only the FG
-extension. Missing camera data, provider mismatch or a generation override
-fails the test. The probe uses a fixed camera, depth and motion vectors.
+extension. The test rejects missing camera data, a provider mismatch or an
+alternate generation backend. The probe uses a fixed camera, depth and motion vectors.
 Game integration and HUD composition are outside this test.
 
 Use the local `.local/fg401/inputs.json` configuration with absolute paths.

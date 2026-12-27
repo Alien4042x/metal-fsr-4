@@ -72,6 +72,16 @@ class SmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'requires --kcd-inputs'):
             smoke.select_profiles(False, True)
 
+    def test_queue_pair_requires_matching_loader_and_dxgi(self):
+        symbol = b'WfFgBindQueueObserver\0'
+        flags = b'METAL_FG401_GAME\0METAL_FG_PRESENT_LOG\0'
+        smoke.app.check_queue_pair(symbol, flags + symbol)
+        for stale in (b'', symbol[:-1], b'WfFgBindQueueObserverOther\0'):
+            with self.assertRaisesRegex(ValueError, 'loader'):
+                smoke.app.check_queue_pair(stale, flags + symbol)
+            with self.assertRaisesRegex(ValueError, 'DXGI'):
+                smoke.app.check_queue_pair(symbol, flags + stale)
+
     def test_observed_warmup_and_missing_input(self):
         for name, valid in [('live3', True), ('live2', False)]:
             saved = smoke.app.BASE / 'smoke-runs' / name

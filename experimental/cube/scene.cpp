@@ -19,17 +19,25 @@ static UINT W=128,H=96,RW=64,RH=48,ViewW=128,ViewH=96;
 static unsigned MaxFrames=8;static double MaxSeconds=20;
 static bool Visible=false;static std::atomic<bool> stopRequested{false};
 static bool ProfileProbe=false;
-static bool ProfileToggleRife=false;
+// The hidden cadence fixture records partial output counts during warmup.
+// Its verifier checks them against the number of completed FG submissions.
+#ifdef WF_CUBE_CADENCE
+static constexpr bool CadenceProbe=true;
+#else
+static constexpr bool CadenceProbe=false;
+#endif
+static bool CheckAllProfiles=false;
 enum class HudLayout { rectangles, fullscreen, separateList };
 static HudLayout HudProbe=HudLayout::rectangles;
 static bool HudProbeExplicit=false;
 struct RenderProfile {const char* name;UINT numerator,denominator;};
 static constexpr RenderProfile Balanced{"balanced",10,17}, Quality{"quality",2,3}, Performance{"performance",1,2};
 static constexpr RenderProfile DefaultProfiles[]={Balanced,Quality,Performance,Balanced,Performance,Quality,Balanced};
+#ifndef WF_CUBE_CADENCE
 static constexpr RenderProfile AllProfiles[]={Balanced,Performance,{"ultraperf",1,3},{"native",1,1},Quality,Balanced};
+#endif
 static const RenderProfile* Profiles=DefaultProfiles;
-static unsigned FramesPerProfile=6, ProfileCount=sizeof(DefaultProfiles)/sizeof(*DefaultProfiles);
-static bool CheckAllProfiles=false;
+static unsigned FramesPerProfile=6, ProfileCount=CadenceProbe?1:sizeof(DefaultProfiles)/sizeof(*DefaultProfiles);
 static void selectProfile(unsigned phase){
  const auto& p=Profiles[phase];
  const auto scale=[&](UINT size){return (size*p.numerator+p.denominator/2)/p.denominator;};
@@ -86,12 +94,7 @@ struct Scene {
  ID3D12DescriptorHeap *rtv=nullptr,*dsv=nullptr;ID3D12RootSignature* root=nullptr;
  ID3D12PipelineState *cubePSO=nullptr,*linePSO=nullptr;UINT rtvStep=0;
  unsigned generatedCount() const {
-  if(!externalFg){
-   if(fg.nativeProxyTest){using Probe=unsigned(WINAPI*)();auto module=GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll");
-    auto probe=module?reinterpret_cast<Probe>(GetProcAddress(module,"WfNativeRifeGenerated")):nullptr;
-    return probe?probe():0;}
-   return fg.generatedCallbacks.load();
-  }
+  if(!externalFg)return fg.generatedCallbacks.load();
   using Probe=unsigned(WINAPI*)();auto module=GetModuleHandleW(L"dxgi.dll");
   auto probe=module?reinterpret_cast<Probe>(GetProcAddress(module,"WfFgProbeGenerated")):nullptr;
   return probe?probe():0;
@@ -352,7 +355,6 @@ struct Scene {
    list->CopyResource(clean[i],back[i]);
    barrier(clean[i],D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);cleanReadable[i]=true;
    barrier(back[i],D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
-   fg.recordHudless(clean[i]);
   }
   // A native FidelityFX game supplies HUD-less color in the same configure
   // call that selects its generation callback.  Reproduce that contract here
@@ -489,10 +491,9 @@ static int runScene(HWND window,HWND canvas,HWND label,const std::wstring& base)
         "bounded cube angle speed");}
   while(frames<MaxFrames&&elapsed(start,Clock::now())<MaxSeconds&&!stopRequested){
    const unsigned phase=frames/FramesPerProfile;
-   const bool phaseStart=ProfileProbe&&frames%FramesPerProfile==0;
-   const bool firstInProfile=phaseStart&&phase<ProfileCount;
+   const bool firstInProfile=ProfileProbe&&frames%FramesPerProfile==0;
    if(firstInProfile){
-    if(CheckAllProfiles&&!phase){
+    if((CheckAllProfiles||CadenceProbe)&&!phase){
      UINT count=0;
      const auto hr=s.swap->GetLastPresentCount(&count);
      printf("BACKEND_START hr=%08lx count=%u\n",(unsigned long)hr,count);
@@ -500,15 +501,6 @@ static int runScene(HWND window,HWND canvas,HWND label,const std::wstring& base)
     }
     printf("PROFILE_PROBE_BEGIN phase=%u name=%s frame=%u\n",phase,Profiles[phase].name,frames);
     if(frames)s.switchProfile(phase);
-    const auto path=base+L"\\profile-"+std::to_wstring(phase);
-    need(SetEnvironmentVariableW(L"METAL_RIFE_DUMP_PREFIX",path.c_str())!=0,"profile capture prefix");
-   }
-   if(phaseStart&&!firstInProfile){
-    const bool enabled=phase>ProfileCount;
-    need(SetEnvironmentVariableW(L"Enabled_Metal_FG",enabled?L"1":L"0")!=0,"probe RIFE toggle");
-    const auto path=base+L"\\profile-"+std::to_wstring(phase);
-    need(SetEnvironmentVariableW(L"METAL_RIFE_DUMP_PREFIX",path.c_str())!=0,"toggle capture prefix");
-    printf("PROFILE_TOGGLE_BEGIN enabled=%u frame=%u\n",unsigned(enabled),frames);
    }
    const auto frameStart=Clock::now();const double previousAuxMs=elapsed(previous,frameStart)*1000;
    const bool smallGate=MaxFrames==8;
@@ -517,7 +509,7 @@ static int runScene(HWND window,HWND canvas,HWND label,const std::wstring& base)
 #ifdef WF_CUBE_AMD401
       s.fg.readback &&
 #endif
-      (HudProbe!=HudLayout::rectangles?(!CheckAllProfiles&&frames==1):!ProfileProbe&&((frames==captureFrame)||
+      (HudProbe!=HudLayout::rectangles?(!CadenceProbe&&!CheckAllProfiles&&frames==1):!ProfileProbe&&((frames==captureFrame)||
       (!menuAB&&(frames==4||(smallGate?frames==6:(s.captureCount==1&&elapsed(start,Clock::now())>=MaxSeconds*.75))))));
    const double sceneSeconds=elapsed(start,Clock::now());
    const bool menuOpen=ProfileProbe||(menuAB&&sceneSeconds>=4&&sceneSeconds<8);
@@ -536,16 +528,15 @@ static int runScene(HWND window,HWND canvas,HWND label,const std::wstring& base)
    ++frames;history.push_back(ms);if(history.size()>180)history.erase(history.begin());if(frames>5&&!capture)measured.push_back(ms);
    if(ProfileProbe&&frames%FramesPerProfile==0){
     s.drainGeneration();
-    if(CheckAllProfiles){
+    if(CheckAllProfiles||CadenceProbe){
      UINT count=0;DXGI_FRAME_STATISTICS stats{};
      const auto hr=s.swap->GetLastPresentCount(&count),shr=s.swap->GetFrameStatistics(&stats);
      printf("BACKEND_DRAIN phase=%u hr=%08lx count=%u stats_hr=%08lx stats_count=%u refresh=%u\n",
             phase,(unsigned long)hr,count,(unsigned long)shr,stats.PresentCount,stats.PresentRefreshCount);
-     s.reportHudProbe(frames);
-     need(hr==S_OK&&shr==S_OK&&count==2*frames&&stats.PresentCount==count,"two presentations per input");
+     s.reportHudProbe(CheckAllProfiles?frames:0);
+     if(CheckAllProfiles)need(hr==S_OK&&shr==S_OK&&count==2*frames&&stats.PresentCount==count,"two presentations per input");
     }
-    if(phase<ProfileCount)printf("PROFILE_PROBE_END phase=%u name=%s frames=%u\n",phase,Profiles[phase].name,s.fsr.frames);
-    else printf("PROFILE_TOGGLE_END enabled=%u frame=%u\n",unsigned(phase>ProfileCount),frames);
+    printf("PROFILE_PROBE_END phase=%u name=%s frames=%u\n",phase,Profiles[phase].name,s.fsr.frames);
    }
    const auto uiStart=Clock::now();
    if(frames==1||sampled){double total=0;for(auto v:history)total+=v;const double avg=total/history.size();wchar_t text[256];
@@ -581,23 +572,27 @@ int wmain(){setvbuf(stdout,nullptr,_IONBF,0);SetErrorMode(SEM_FAILCRITICALERRORS
   const DWORD profileLength=GetEnvironmentVariableA("WF_CUBE_PROFILE_PROBE",profileMode,sizeof(profileMode));
   ProfileProbe=profileLength>0;
   CheckAllProfiles=profileLength==3&&strcmp(profileMode,"all")==0;
-  ProfileToggleRife=ProfileProbe&&GetEnvironmentVariableA("WF_CUBE_PROFILE_TOGGLE_RIFE",nullptr,0)>0;
   char hudLayout[32]{};const DWORD hudLength=GetEnvironmentVariableA("WF_CUBE_HUD_BOUNDARY_PROBE",hudLayout,sizeof(hudLayout));
   if(hudLength){
-   need(ProfileProbe&&!ProfileToggleRife&&hudLength<sizeof(hudLayout),"HUD boundary probe configuration");
+   need(ProfileProbe&&hudLength<sizeof(hudLayout),"HUD boundary probe configuration");
    if(strcmp(hudLayout,"fullscreen")==0)HudProbe=HudLayout::fullscreen;
    else if(strcmp(hudLayout,"separate-list")==0)HudProbe=HudLayout::separateList;
    else need(false,"known HUD layout");
    HudProbeExplicit=GetEnvironmentVariableA("WF_CUBE_EXPLICIT_HUD_BOUNDARY",nullptr,0)>0;
   }
+#ifdef WF_CUBE_CADENCE
+  need(ProfileProbe&&!CheckAllProfiles&&HudProbe==HudLayout::separateList,"cadence requires separate-list profile capture");
+  FramesPerProfile=option("CADENCE_SAMPLES",10,8,360);
+#else
   if(CheckAllProfiles){
-   need(HudProbe==HudLayout::separateList&&!ProfileToggleRife,"all profiles require separate-list HUD capture");
+   need(HudProbe==HudLayout::separateList,"all profiles require separate-list HUD capture");
    Profiles=AllProfiles;ProfileCount=sizeof(AllProfiles)/sizeof(*AllProfiles);
    // Cover the complete Ultra Performance jitter sequence by default.
    FramesPerProfile=option("WF_CUBE_FRAMES_PER_PROFILE",75,8,360);
   }
-  if(ProfileProbe){selectProfile(0);MaxFrames=FramesPerProfile*(ProfileCount+(ProfileToggleRife?2:0));}
-  if(!CheckAllProfiles&&HudProbe!=HudLayout::rectangles)MaxFrames=FramesPerProfile;
+#endif
+  if(ProfileProbe){selectProfile(0);MaxFrames=FramesPerProfile*ProfileCount;}
+  if(!CadenceProbe&&!CheckAllProfiles&&HudProbe!=HudLayout::rectangles)MaxFrames=FramesPerProfile;
   ViewW=std::min(W,UINT(1200));ViewH=std::max(1u,UINT(uint64_t(H)*ViewW/W));
   wchar_t dir[2048]{};const DWORD n=GetEnvironmentVariableW(L"FSR_LAB_OUTPUT_DIR",dir,2048);need(n&&n<2048,"output directory");
   WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"FFXGamepathCube";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);need(RegisterClassW(&wc)!=0,"window class");

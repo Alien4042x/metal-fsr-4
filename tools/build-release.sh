@@ -2,7 +2,7 @@
 # Assemble the experimental Wine package without copying anything into a game.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 local_dir="$root/.local/workbench"
 archives="$local_dir/archives"
 native_input="$local_dir/inputs/metal-fsr4.dylib"
@@ -59,7 +59,7 @@ ln -s ../x86_64-windows/amd_fidelityfx_loader_dx12.dll \
     cd "$root"
     "$compiler" -std=c++17 -O2 -Wall -Wextra -Werror -shared \
         -static -static-libstdc++ -static-libgcc \
-        experimental/rife/game_probe.cpp \
+        src/runtime/fsr_fg_forwarder.cpp \
         -o "$stage/lib/wine/x86_64-windows/amd_fidelityfx_framegeneration_dx12.dll" \
         -ld3d12 -ldxgi -ldxguid
 )

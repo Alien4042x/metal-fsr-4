@@ -83,15 +83,24 @@ def build_adapter(path, driver):
     need(win(driver).encode('utf-16-le') in path.read_bytes(), 'adapter missing pinned driver path')
 
 
+def check_queue_pair(loader, data):
+    # Check both halves before staging. The smoke run also verifies the live binding.
+    symbol = b'WfFgBindQueueObserver\0'
+    need(symbol in loader, 'rebuild the upscaler loader for the shared queue observer')
+    need(symbol in data, 'rebuild DXGI for the shared queue observer')
+    for key in ('METAL_FG401_GAME', 'METAL_FG_PRESENT_LOG'):
+        need(key.encode() in data or key.encode('utf-16-le') in data, f'DXGI lacks {key}')
+
+
 def stage(run, cfg):
     data = DXGI.read_bytes()
-    for key in ('METAL_FG401_GAME', 'METAL_FG_PRESENT_LOG', 'WfFgBindRifeQueueObserver'):
-        need(key.encode() in data or key.encode('utf-16-le') in data, f'DXGI lacks {key}')
+    loader = cfg['loader'].read_bytes()
+    check_queue_pair(loader, data)
     (run / 'dxgi.dll').write_bytes(data)
     for arch in ('x86_64', 'aarch64'):
         dest = run / 'package/lib/wine' / (arch + '-windows')
         dest.mkdir(parents=True)
-        shutil.copyfile(cfg['loader'], dest / probe.LOADER)
+        (dest / probe.LOADER).write_bytes(loader)
     build_adapter(run / 'amdxc64.dll', cfg['driver'])
 
 
@@ -104,14 +113,14 @@ def environment(run, cfg, prefix=PREFIX, exe=KCD.name):
         WINEDLLOVERRIDES='dxgi=n,b;nvapi=b;nvapi64=b;nvngx=b;amdxc64,amdxcffx64,amd_fidelityfx_framegeneration_dx12=n',
         WINE_DXGI_PROXY_DLL=win(run / 'dxgi.dll'), WINE_DXGI_PROXY_EXE=exe,
         D3DMETAL_UPSCALER_PROFILE='nvidia', D3DM_VENDOR_ID='4318', D3DM_DEVICE_ID='10370',
-        D3DM_DEVICE_DESCRIPTION='NVIDIA GeForce RTX 4080', D3DM_ENABLE_METALFX='1',
+        D3DM_DEVICE_DESCRIPTION='NVIDIA GeForce RTX 4080',
         MTL_HUD_ENABLED='1', MTL_HUD_LOG_ENABLED='1',
         METAL_FSR4_ASSET_ROOT=str(cfg['assets']), METAL_FSR4_NEURAL_HEIGHT='720', METAL_FSR4_UPGRADE31='1',
         METAL_FSR4_TRACE='0', METAL_FSR4_TRACE_DIR=win(run),
         METAL_FG_DXGI_BACKEND=win(cfg['d3dmetal'] / 'wine/aarch64-windows/dxgi.dll'),
         METAL_FG_CAPTURE_HUDLESS='1', METAL_FG_REQUIRE_EARLY_HUDLESS='1', METAL_FG_HUD_QUEUE_BOUNDARY='1',
         METAL_FG_TRACE_PATH=win(run / 'dxgi.log'), METAL_FG_PRESENT_LOG=win(run / 'cadence.csv'),
-        # The existing loader requires "amd" for the shared queue observer.
+        # Select the same pre-HUD boundary in the loader and DXGI.
         # DXGI selects only the ML provider when METAL_FG401_GAME is set.
         Enabled_Metal_FG='1', METAL_FSR4_FG='amd', METAL_FG401_GAME='1', MLFG_UPGRADE='1',
         METAL_FG401_CAMERA='static-test', METAL_FSR4_ORIGINAL_FG=win(FG),

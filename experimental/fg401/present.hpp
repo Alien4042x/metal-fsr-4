@@ -10,7 +10,6 @@
 // Read back both neighbours and the intermediate image before presentation.
 struct SceneFrameGeneration final: FrameGenerationBridge {
  static constexpr bool nativeProxyTest=false,hudlessTest=false;
- void recordHudless(ID3D12Resource*) {}
  using Buffer=Microsoft::WRL::ComPtr<ID3D12Resource>;
  Buffer samples[3];
  UINT rowBytes=0;
@@ -268,7 +267,7 @@ struct SceneFrameGeneration final: FrameGenerationBridge {
   printf("FG401_TOTAL inputs=%u callbacks=%u real=%u generated=%u errors=%u shaders=%u captured=%u\n",
          n,dispatchReports.load(),realCallbacks.load(),generatedPresents.load(),callbackFailures.load(),
          metalFgShaderCache::replaced.load(),captured.load());
-  need(activeProvider==amd401Id&&!generationOverride&&metalFgShaderCache::replaced==78,"FG401 provider or shader mismatch");
+  need(activeProvider==amd401Id&&metalFgShaderCache::replaced==78,"FG401 provider or shader mismatch");
   need(dispatchReports==n&&generatedCallbacks==n&&realCallbacks==n&&generatedPresents==n&&!callbackFailures,
        "FG401 callback or output mismatch");
   if(ticks){

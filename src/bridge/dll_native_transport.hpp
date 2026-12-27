@@ -39,19 +39,15 @@ class DllNativeTransport {
   ID3D12CommandQueue* probe=nullptr;D3D12_COMMAND_QUEUE_DESC desc{};check(d->CreateCommandQueue(&desc,IID_PPV_ARGS(&probe)),"queue rendezvous");
   auto release=[](ID3D12CommandQueue* queue){queue->Release();};
   std::unique_ptr<ID3D12CommandQueue,decltype(release)> probeOwner(probe,release);
-  wchar_t mode[5]{};
-  const bool rifeMode=GetEnvironmentVariableW(L"METAL_FSR4_FG",mode,5)==4&&wcscmp(mode,L"rife")==0;
-  if(sharedQueueObserver||rifeMode||wfFgQueueMode::amdBoundaryRequested()){
+  if(sharedQueueObserver||wfFgQueueMode::amdBoundaryRequested()){
    auto dxgi=GetModuleHandleW(L"dxgi.dll");
    using Bind=BOOL(WINAPI*)(ID3D12CommandQueue*,DllNativeSplit::Execute,DllNativeSplit::Execute*);
-   auto bind=dxgi?reinterpret_cast<Bind>(GetProcAddress(dxgi,"WfFgBindRifeQueueObserver")):nullptr;
-   if(bind){
-    need(bind(probe,&DllNativeSplit::execute,&DllNativeSplit::queueOriginal)!=0,"FSR shared queue observer");
-    sharedQueueObserver=true;
-    puts("FSR_QUEUE_OBSERVER owner=dxgi");
-    return;
-   }
-   need(!sharedQueueObserver,"shared DXGI observer available");
+   auto bind=dxgi?reinterpret_cast<Bind>(GetProcAddress(dxgi,wfFgQueueMode::bindName)):nullptr;
+   need(bind!=nullptr,"matching DXGI queue observer required");
+   need(bind(probe,&DllNativeSplit::execute,&DllNativeSplit::queueOriginal)!=0,"FSR shared queue observer");
+   sharedQueueObserver=true;
+   puts("FSR_QUEUE_OBSERVER owner=dxgi");
+   return;
   }
   queueTable=*reinterpret_cast<void***>(probe);originalExecute=queueTable[10];need(!DllNativeSplit::queueOriginal,"single DLL queue observer");
   DWORD protection;check(VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&protection)?S_OK:E_FAIL,"queue vtable protect");

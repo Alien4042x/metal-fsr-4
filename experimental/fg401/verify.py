@@ -92,7 +92,7 @@ def check(data,rows,rec):
     need(rec['cube']==0 and rec['boot']==0 and rec['-w']==0,'process failed')
     need(rec['driver']==DRIVER and rec['provider']==SPECS['provider_sha256'],'inputs changed')
     need(n>=8 and len(rows)==n,'wrong number of frames')
-    need(not re.search(r'FAIL|FG_FALLBACK|FG_PROVIDER_SWITCH|UNEXPECTED_FALLBACK|FG_LEGACY_PREPARE|RIFE_FG_PAIR',data),'unexpected fallback/error')
+    need(not re.search(r'FAIL|FG_FALLBACK|FG_PROVIDER_SWITCH|UNEXPECTED_FALLBACK|FG_LEGACY_PREPARE',data),'unexpected fallback/error')
     mode=rec.get('mode','fg')
     timed=mode in ('gpu-timing','gpu-prefixes')
     need((timed or mode in ('fg','fsr-only')) and (mode=='fg' or not capture),'invalid probe mode')

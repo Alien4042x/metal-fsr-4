@@ -46,7 +46,7 @@ def variant_cube(dest,kind):
     (dest/'variant_manifest.hpp').write_text(header)
     cxx=os.environ.get('MINGW_CXX',str(Path.home()/'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
     subprocess.run([cxx,'-std=c++17','-Wall','-Wextra','-Werror','-O2','-static','-municode',
-                    '-DWF_CUBE_AMD401','-DWF_FG401_VARIANT','-I'+str(dest),'-Iexperimental/bridge-baseline',
+                    '-DWF_CUBE_AMD401','-DWF_FG401_VARIANT','-I'+str(dest),
                     '-Isrc/runtime','experimental/cube/scene.cpp','-o',dest/'fg401.exe',
                     '-ld3d12','-ldxgi','-ldxguid','-ld3dcompiler','-lpsapi','-lbcrypt'],cwd=ROOT,check=True)
     return targets

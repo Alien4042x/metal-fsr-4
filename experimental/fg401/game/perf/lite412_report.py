@@ -30,7 +30,7 @@ def hud(run):
     m=results['metadata']
     need((m['width'],m['height'],m['format'])==(3440,1440,28),'wrong capture format')
     need(not results['all_black'] and not results['identical_rgb'],'invalid triplet')
-    # Rectangle from steady.cpp paintMenu. Compare RGB only, as the FG
+    # Rectangle from scene.cpp paintMenu. Compare RGB only, as the FG
     # surface has a separate alpha convention from the upscaler output.
     frames=[np.memmap(folder/(name+'.raw'),dtype=np.uint8,mode='r',shape=(1440,3440,4))
             for name in ('previous','generated','current')]

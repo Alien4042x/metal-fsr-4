@@ -145,7 +145,7 @@ if __name__ == '__main__':
     parser.add_argument('trace', nargs='?', type=Path)
     expectation = parser.add_mutually_exclusive_group()
     expectation.add_argument('--expect', choices=('fsr_continuation', 'other_submitted_list'))
-    expectation.add_argument('--expect-generation', choices=('amd', 'rife'))
+    expectation.add_argument('--expect-generation', choices=('amd',))
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
     if args.self_test:

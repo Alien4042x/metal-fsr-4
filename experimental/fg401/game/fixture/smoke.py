@@ -47,7 +47,7 @@ static void selectProfile(unsigned phase){
 }
 ''' + source[end:]
     include = '#include "scene_ffx_gamepath_provider.hpp"'
-    provider = (app.PROJECT / 'experimental/bridge-baseline/scene_ffx_gamepath_provider.hpp').read_text()
+    provider = (app.PROJECT / 'experimental/cube/scene_ffx_gamepath_provider.hpp').read_text()
     old = 'x.cameraNear=.1f;x.cameraFar=100;x.cameraFovAngleVertical=2*atanf(1/1.8f);x.viewSpaceToMetersFactor=1;'
     need(source.count(include) == provider.count(old) == 1, 'unexpected scene camera source')
     camera = r'''
@@ -66,8 +66,8 @@ static void selectProfile(unsigned phase){
 def build_scene(output, profiles):
     # Cold pipeline creation took 61.4 seconds in the first test. The original
     # 60-second budget included the entire first frame and stopped before #2.
-    source = app.probe.checked(FIXTURE / 'steady.cpp',
-        'd93d3501514c656f27304393b0be5e35912af5a756c9e83a8ea24790a7ba234a').read_text()
+    source = app.probe.checked(app.PROJECT / 'experimental/cube/scene.cpp',
+        'f017ea1700b0ef83163bdb74084e7d3072c52e7a92e958f13952e9a58df36b5e').read_text()
     old = 'option("WF_CUBE_SECONDS",20,1,60)'
     need(source.count(old) == 1, 'unexpected scene time limit')
     source = source.replace(old, f'option("WF_CUBE_SECONDS",20,1,{LIMIT})')
@@ -75,7 +75,7 @@ def build_scene(output, profiles):
         source = kcd_source(source, profiles)
     cxx = os.environ.get('MINGW_CXX', str(Path.home() / 'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
     subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-municode',
-                    '-I', app.PROJECT / 'experimental/bridge-baseline', '-I', app.PROJECT / 'src/runtime',
+                    '-DWF_CUBE_CADENCE', '-I', app.PROJECT / 'src/runtime',
                     '-I', app.PROJECT / 'experimental/cube', '-x', 'c++', '-', '-o', output,
                     '-ld3d12', '-ldxgi', '-ldxguid', '-ld3dcompiler', '-lpsapi'],
                    input=source.encode(), check=True)

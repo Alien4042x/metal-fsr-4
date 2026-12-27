@@ -80,7 +80,7 @@ run_choice() {
     fi
     case "$choice" in
         1|build)
-            sh "$project_dir/experimental/rife/build-clean-release.sh"
+            sh "$project_dir/tools/build-release.sh"
             ;;
         2|verify) verify_release ;;
         3|status) show_status ;;

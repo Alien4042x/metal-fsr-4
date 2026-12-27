@@ -104,7 +104,6 @@ def main():
     cli.add_argument('--budget-us',type=int,default=15000,choices=(5000,15000))
     cli.add_argument('--temporal',choices=('stock','join','cache','combo','lite412'))
     cli.add_argument('--precise',action='store_true',help='benchmark only: yield until poll deadline instead of sleeping')
-    cli.add_argument('--no-metalfx',action='store_true',help='omit the optional D3DMetal MetalFX flag for matched controls')
     cli.add_argument('--count',type=int,default=46)
     cli.add_argument('--triplet',action='store_true')
     cli.add_argument('--adaptive',action='store_true',help='use recent Present cadence, up to 5 ms')
@@ -134,8 +133,7 @@ def main():
         fx,prefix,env=prepare(*args)
         if lite:
             env.pop('METAL_FSR4_NEURAL_HEIGHT',None)
-        if lite or opt.no_metalfx:
-            env.pop('D3DM_ENABLE_METALFX',None)
+        need('D3DM_ENABLE_METALFX' not in env,'unexpected MetalFX setting')
         if opt.pacing=='even':env['METAL_FG_AMD_PACING']='even'
         if opt.precise:env['WF_CUBE_PRECISE']='1'
         if opt.schedule:env['WF_CUBE_SCHEDULE']=opt.schedule
