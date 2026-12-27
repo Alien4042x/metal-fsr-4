@@ -2,7 +2,11 @@
 #include <cmath>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-pragmas"
-#include "../vendor/fsr-sdk-2.3.0/framegeneration/include/ffx_framegeneration.h"
+#ifdef WF_FG402_CUBE
+#include <framegeneration/include/ffx_framegeneration.h>
+#else
+#include "../vendor/fsr-sdk/framegeneration/include/ffx_framegeneration.h"
+#endif
 #pragma clang diagnostic pop
 
 // Normalize application-owned SDK inputs without caching frames or retaining GPU objects.

@@ -113,6 +113,47 @@ struct Graph {
         require(b && b.contents==(void*)address && b.length>=bytes,"Metal mapping failed");
         return b;
     }
+    unsigned encode(id<MTLCommandBuffer> cb, Buffer working, unsigned firstPass, unsigned end, bool sampling) {
+        unsigned count=0;
+        id<MTLComputeCommandEncoder> encoder=nil;
+        for (unsigned j=firstPass;j<=end;++j) {
+            if(j==firstPass || sampling) {
+#ifdef TAIL_CUBE_COUNTERS
+                if(sampling)encoder=counter.encoder(cb,j-firstPass);
+                else
+#endif
+                encoder=[cb computeCommandEncoder];
+                require(encoder!=nil,"compute encoder");
+                [encoder setBuffer:working offset:0 atIndex:0];
+                [encoder setBuffer:weights offset:0 atIndex:1];
+                if (decoded) [encoder setBuffer:decoded offset:0 atIndex:3];
+            }
+            Grid shape=grid(j);
+            [encoder setComputePipelineState:pso[j]];
+            [encoder setBuffer:constants offset:constantSize*(j-firstPass) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(shape.x,shape.y,shape.z)
+                    threadsPerThreadgroup:(j==18?MTLSizeMake(8,8,1):MTLSizeMake(32,1,waves(j)))];
+            if (j==end || sampling) [encoder endEncoding];
+            else [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            ++count;
+        }
+        return count;
+    }
+#ifdef WF_FG402_PREPARE_NEXT
+    // Fast uses one persistent shared UAV. Bind resources and record only,
+    // leaving the contents and the actual submission behind the producer fence.
+    id<MTLCommandBuffer> prepared=nil;
+    unsigned preparedFirst=0, preparedCount=0;
+    void prepareNext(bool prefix) {
+        const unsigned begin=prefix?start(mode):beginEarly(mode);
+        const unsigned end=prefix?last:endEarly(mode);
+        auto cb=[queue commandBuffer];
+        require(cb!=nil,"next Metal buffer");
+        preparedCount=encode(cb,scratch,begin,end,false);
+        preparedFirst=begin;
+        prepared=cb;
+    }
+#endif
     void run(Args& a) {
         const bool prefix=expected<=earlyLast;
         const unsigned end=prefix?endEarly(mode):last;
@@ -149,7 +190,27 @@ struct Graph {
             for (unsigned i=0;i<weightsSize;++i) out[i]=values[bytes[i]];
         }
         memcpy(constants.contents,(const void*)a.constants,(end+1-expected)*constantSize);
+#ifdef FG402_SNAPSHOT
+        // Dedicated Cube replay build only. Capture the full shared UAV
+        // after the input fence, and again before signaling the output.
+        auto snapshot=[&](const char* name,const void* ptr,size_t bytes) {
+            if(a.frame!=10)return;
+            require(inPlace(mode) && a.src==a.dst,"snapshot mapping");
+            auto path=std::string(FG402_SNAPSHOT)+(prefix?"/early-":"/late-")+name+".bin";
+            auto f=fopen(path.c_str(),"wbx");
+            require(f!=nullptr,"snapshot create");
+            auto n=fwrite(ptr,1,bytes,f);
+            require(fclose(f)==0 && n==bytes,"snapshot write");
+        };
+        snapshot("in",reinterpret_cast<const void*>(a.src),scratchSize);
+        snapshot("constants",constants.contents,(end+1-expected)*constantSize);
+        snapshot("weights",weights.contents,weightsSize);
+#endif
+#ifdef WF_FG402_PREPARE_NEXT
+        id<MTLCommandBuffer> cb=prepared ? prepared : [queue commandBuffer];
+#else
         auto cb=[queue commandBuffer];
+#endif
         require(cb!=nil,"command buffer");
         // Both Map ranges remain alive until completion. Keep the full backing
         // extent, including when a shorter window is copied to/from D3D12.
@@ -176,32 +237,36 @@ struct Graph {
 #else
         constexpr bool sampling=false;
 #endif
-        id<MTLComputeCommandEncoder> encoder=nil;
-        for (unsigned j=expected;j<=end;++j) {
-            if(j==expected || sampling) {
-#ifdef TAIL_CUBE_COUNTERS
-                if(sampling)encoder=counter.encoder(cb,j-expected);
-                else
-#endif
-                encoder=[cb computeCommandEncoder];
-                require(encoder!=nil,"compute encoder");
-                [encoder setBuffer:working offset:0 atIndex:0];
-                [encoder setBuffer:weights offset:0 atIndex:1];
-                if (decoded) [encoder setBuffer:decoded offset:0 atIndex:3];
-            }
-            Grid shape=grid(j);
-            [encoder setComputePipelineState:pso[j]];
-            [encoder setBuffer:constants offset:constantSize*(j-expected) atIndex:2];
-            [encoder dispatchThreadgroups:MTLSizeMake(shape.x,shape.y,shape.z)
-                    threadsPerThreadgroup:(j==18?MTLSizeMake(8,8,1):MTLSizeMake(32,1,waves(j)))];
-            if (j==end || sampling) [encoder endEncoding];
-            else [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            ++a.dispatched;
+#ifdef WF_FG402_PREPARE_NEXT
+        require(mode==Fast && inPlace(mode) && !sampling,"requires shared fast path");
+        if(prepared) {
+            require(preparedFirst==expected && preparedCount==end+1-expected,"prepared range");
+            a.dispatched=preparedCount;
+            prepared=nil;
+            if(a.frame==1)fprintf(stderr,"FG402_PREPARED first=%u count=%u frame=1\n",expected,preparedCount);
+        } else {
+            require(!a.frame && prefix,"missing prepared Metal buffer");
+            a.dispatched=encode(cb,working,expected,end,false);
         }
         [cb commit];
+        try {
+            prepareNext(prefix);
+        } catch(...) {
+            // The worker may release the D3D12 gate on error. Retire the
+            // submitted Metal segment first so the UAV is safe to reuse.
+            [cb waitUntilCompleted];
+            throw;
+        }
+#else
+        a.dispatched=encode(cb,working,expected,end,sampling);
+        [cb commit];
+#endif
         [cb waitUntilCompleted];
         if (cb.error) fprintf(stderr,"%.1200s\n",cb.error.localizedDescription.UTF8String);
         require(cb.status==MTLCommandBufferStatusCompleted && !cb.error,"Metal completion");
+#ifdef FG402_SNAPSHOT
+        snapshot("out",working.contents,scratchSize);
+#endif
 #ifdef TAIL_CUBE_COUNTERS
         if(sampling)counter.report(a.frame,expected,end+1-expected);
 #endif
@@ -218,7 +283,7 @@ int32_t invoke(void* pointer) {
     @autoreleasepool {
         try {
             auto* p=static_cast<Args*>(pointer);
-            if (!p || p->version!=2 || p->length!=sizeof(Args)) return 1;
+            if (!p || p->version!=tail401::bridgeVersion || p->length!=sizeof(Args)) return 1;
             p->completed=p->dispatched=0;
             p->gpuMs=p->copyInMs=p->copyOutMs=0;
             if (p->op==0 && !live) {

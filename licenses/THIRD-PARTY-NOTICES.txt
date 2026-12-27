@@ -8,7 +8,7 @@ These notices do not assign a license to the project's original implementation.
 AMD FidelityFX SDK API headers (2026)
 Locations:
   src/vendor/FidelityFX-SDK/Kits/FidelityFX/ (pinned Git submodule)
-  src/vendor/fsr-sdk-2.3.0/ (compatibility symlink)
+  src/vendor/fsr-sdk/ (compatibility symlink)
 
 This file is part of the FidelityFX SDK.
 

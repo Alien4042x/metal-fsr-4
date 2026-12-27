@@ -17,20 +17,27 @@ def normalized(path):
 
 def build(config,sample,paired,tree=False,vector=False):
     cfg=json.loads(config.read_text())
-    scene=Path(cfg['scene']).resolve()
-    engine=Path(cfg['runtime']).resolve()/'bin'
-    cxx=Path(os.environ.get('MINGW_CXX',Path.home()/'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
     provider=checked(SDK/FG,SPECS['provider_sha256'])
     need(sum((paired,tree,vector))<=1,'conflicting variants')
     subset='tree' if tree else 'vector' if vector else None
     selected=[r for r in SPECS['shaders'] if sample is None or sample==r['id']]
     rows=[r for r in selected if not subset or changed_shader(subset,r['id'])]
     need(len(rows)==(1 if sample is not None else 18 if tree else 26 if vector else 78),'bad shader selection')
-    for f,h in DXC.items():checked(scene/f,h)
     dest=Path(tempfile.mkdtemp(dir=OUT,prefix=subset+'-' if subset else 'paired-' if paired else 'reference-'))
     print(dest,flush=True)
     src=dest/'originals'
     subprocess.run([sys.executable,HERE/'extract_dxil.py',provider,'--output-dir',src],check=True)
+    lower_set(cfg,dest,rows,selected,paired,subset,SPECS['provider_sha256'],reference=True)
+
+
+def lower_set(cfg,dest,rows,selected,paired,subset,provider_hash,*,reference):
+    # The caller verifies the provider, pass identities and input hashes.
+    tree,vector=subset=='tree',subset=='vector'
+    scene=Path(cfg['scene']).resolve()
+    engine=Path(cfg['runtime']).resolve()/'bin'
+    cxx=Path(os.environ.get('MINGW_CXX',Path.home()/'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
+    for f,h in DXC.items():checked(scene/f,h)
+    src=dest/'originals'
     scratch=dest/'work'
     scratch.mkdir()
     for f in DXC:shutil.copy2(scene/f,scratch/f)
@@ -75,11 +82,11 @@ def build(config,sample,paired,tree=False,vector=False):
             need('VALIDATE_STATUS=00000000' in report and 'REDISASSEMBLE hr=00000000' in report,'DXIL validation')
             blob=normalized(scratch/'model.bin')
             actual=hashlib.sha256(blob).hexdigest()
-            if not paired and not subset:need(actual==row['lowered_sha256'],f'reference mismatch {ident}: {actual}')
+            if reference and not paired and not subset:need(actual==row['lowered_sha256'],f'reference mismatch {ident}: {actual}')
             if subset:need(actual!=row['lowered_sha256'],f'unchanged candidate shader {ident}')
             (cache/row['lowered_file']).write_bytes(blob)
             if idx%10==0 or idx==len(rows):print('validated',idx,'of',len(rows),flush=True)
-        record={'provider':SPECS['provider_sha256'],'paired':paired,'tree':tree,'vector':vector,
+        record={'provider':provider_hash,'paired':paired,'tree':tree,'vector':vector,
                 'hashes':{r['sha256']:hashlib.sha256((cache/r['lowered_file']).read_bytes()).hexdigest() for r in selected}}
         (dest/'build.json').write_text(json.dumps(record,indent=2)+'\n')
     finally:

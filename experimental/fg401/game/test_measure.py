@@ -1,5 +1,8 @@
 import unittest
-from measure import generation_time, compute_samples, cadence_gaps, present_lead
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from measure import (generation_time, compute_samples, cadence_gaps, present_lead, verify_provider,
+                     measure, check_generation, generation_runs)
 
 
 def done(n):
@@ -7,6 +10,55 @@ def done(n):
 
 
 class MeasureTests(unittest.TestCase):
+    def test_partial_generation_runs(self):
+        rows=[dict(game_ok=i,generated=n,captured=n) for i,n in enumerate([8,8,9,10,10,10,11,11])]
+        self.assertEqual(generation_runs(rows),dict(starts=2,stops=2,consecutive_generated_pairs=1))
+        for bad in [[],rows[:2],rows[::2],rows[:3]+[dict(rows[3],captured=9)],
+                    rows[:3]+[dict(rows[3],captured=11,generated=11)]]:
+            with self.assertRaises(ValueError):
+                generation_runs(bad)
+
+    def test_require_mixed(self):
+        check_generation(12,5,5,True)
+        check_generation(12,12,12,False)
+        for args in [(12,5,5,False),(12,12,12,True),(12,13,13,True),(12,0,0,True),
+                     (12,6,5,True),(12,12,11,False)]:
+            with self.assertRaises(ValueError):
+                check_generation(*args)
+        with self.assertRaises(ValueError):
+            measure(None, originals_only=True, mixed=True)
+
+    def test_provider(self):
+        trace='CONTEXT version=4.0.2 id=f600000001000002 shaders=78 mode=fast skipped=0'
+        verify_provider('amd402',trace)
+        verify_provider('amd401',trace.replace('4.0.2','4.0.1').replace('001000002','081000001'))
+        for mode, bad in [('amd401',trace), ('idle',trace), ('amd402',''), ('amd402',trace+' ERROR '),
+                          ('amd402',trace.replace('78','77')), ('amd402',trace.replace('001000002','081000001'))]:
+            with self.assertRaises(ValueError):
+                verify_provider(mode,bad)
+        for kwargs in [dict(baseline=True),dict(require_async=True)]:
+            with self.assertRaises(ValueError):
+                measure(None, originals_only=True, **kwargs)
+
+    def test_loaded_provider_without_generation(self):
+        with TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            (p/'dxgi.log').write_text('CONTEXT version=4.0.2 id=f600000001000002 shaders=78 mode=fast skipped=0\n')
+            header=('time_us,mode,width,height,render_width,render_height,game_ok,other_status,generated,'
+                    'failures,captured,queue_copies,missing,dxgi_hr,dxgi_count,stats_hr,stats_count\n')
+            rows=''.join(f'{i*25000},amd402,3440,1440,1720,720,{i},0,0,0,0,0,0,00000000,{i},00000000,{i}\n'
+                         for i in range(1,6))
+            (p/'cadence.csv').write_text(header+rows)
+            (p/'steam.log').write_text(''.join(f'metal-HUD: {i},1,1,25,11,25,11\n' for i in (3,5)))
+            result=measure(p,.1,originals_only=True)
+            self.assertEqual((result['generated'],result['game_ok'],result['hud']['fps']),(0,4,40))
+            with self.assertRaises(ValueError):
+                measure(p,.1)
+            for value in ('1',''):
+                (p/'cadence.csv').write_text(header+rows.replace('720,5,0,0,',f'720,5,0,{value},'))
+                with self.assertRaises(ValueError):
+                    measure(p,.1,originals_only=True)
+
     def test_lead(self):
         row=dict(game_ok='60',generated='40',dxgi_hr='00000000',stats_hr='00000000',
                  dxgi_count='97',stats_count='97')

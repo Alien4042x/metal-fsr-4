@@ -4,6 +4,9 @@
 #include "../bridge/fg_queue_mode.hpp"
 #ifdef WF_FG401_GAME
 #include "../../experimental/fg401/game/dispatch.hpp"
+#ifdef WF_FG401_ASYNC
+#include "../../experimental/fg401/game/early.hpp"
+#endif
 #include "../../experimental/fg401/game/camera_probe.hpp"
 #endif
 #include "hud_command_trace.hpp"
@@ -23,7 +26,7 @@ static constexpr unsigned executeSlot = 10;
 static std::mutex installMutex;
 static void** observedTable = nullptr;
 static std::atomic<Execute> upscaleObserver{nullptr};
-static const char* captureQueueBoundary(ID3D12CommandQueue*,const wfHudTrace::EdgePlan&);
+static const char* captureQueueBoundary(ID3D12CommandQueue*,const wfHudTrace::EdgePlan&,bool afterHud=false);
 
 static void STDMETHODCALLTYPE downstreamExecute(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList*const* lists){
 #if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
@@ -54,11 +57,21 @@ static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3
     wfCamera401::submitted(queue,count,lists);
 #endif
     const auto plan = wfHudTrace::submit(queue,count,lists);
+#if defined(WF_FG401_HUD_TIMING) || defined(WF_FG401_ASYNC)
+    bool markHud=false;
+#endif
     if (plan.runtime) {
         wfHudTrace::edgeCopyRecording = true;
         const char* result = captureQueueBoundary(queue,plan);
         wfHudTrace::edgeCopyRecording = false;
         wfHudTrace::edgeResult(plan,result);
+#ifdef WF_FG401_HUD_TIMING
+        markHud=!std::strcmp(result,"prepared_amd") && (plan.serial<=4 || plan.serial%15==0);
+#endif
+#ifdef WF_FG401_ASYNC
+        if (wfGame401::earlySelected() && plan.after==D3D12_RESOURCE_STATE_PRESENT &&
+            !std::strcmp(result,"prepared_amd")) markHud=true;
+#endif
     }
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
     if (plan.target && !plan.runtime) {
@@ -88,6 +101,17 @@ static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3
     }
 #endif
     downstream(queue,count,lists);
+#if defined(WF_FG401_HUD_TIMING) || defined(WF_FG401_ASYNC)
+    // Only the SDK may execute a registered FG list at the real Present.
+    if(markHud){
+        const char* status=captureQueueBoundary(queue,plan,true);
+#ifdef WF_FG401_HUD_TIMING
+        if(std::strcmp(status,"marked"))wfGame401::log("HUD_MARK_SKIP reason=%s",status);
+#else
+        (void)status;
+#endif
+    }
+#endif
 }
 
 static bool pin(Execute entry) {

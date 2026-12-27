@@ -45,8 +45,10 @@ def layout(p):
 TILES = ((0, 0), (0, 1), (1, 0), (1, 1))
 
 
-def body(shape, compact=False):
+def body(shape, compact=False, *, reuse=False):
     """Emit named fragments. Avoid indexing arrays of matrix structs on M4 Pro."""
+    if reuse and not compact:
+        raise ValueError('skip reuse requires compact activation decoding')
     width = shape['WIDTH']
     decode = 'float(fg401_activation(src[pitch+16+off]))' if compact else 'fg401_decode_fp8(src[pitch+16+off])'
     conv = width - 2
@@ -131,11 +133,13 @@ def body(shape, compact=False):
         yield from init(reduce_bias+64*i)
         for j in range(2*width):
             yield from mma(reduce+(i*2*width+j)*256, f'h{j}')
-        # The skip connection reads the unfiltered center even for leading tiles.
+        # Only tiles past the convolution still hold the raw center in x.
+        # The leading tiles must reload it for the skip connection.
         for suffix, r, x in elements():
+            saved = f'float(x{i}{suffix})' if reuse and i >= conv else decode
             yield f'''    {{
         const uint dx={x}+col, off={i}*plane+dx*16+{r}+row;
-        float v={decode}+c{suffix};
+        float v={saved}+c{suffix};
         if (gid.x*16+dx>=extent.x || gid.y>=extent.y) v=0.f;
         dst[off]=uchar(fg401_canonical(fg401_encode_fp8(v,true)));
     }}'''

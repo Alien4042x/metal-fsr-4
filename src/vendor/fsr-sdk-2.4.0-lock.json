@@ -1,0 +1,18 @@
+{
+  "sdk": "2.4.0",
+  "commit": "7539ae8b6568ad29ed78a753404351daf3b5cca7",
+  "upscale_model": "4.1.2",
+  "frame_generation_provider": "4.0.2",
+  "tested_swapchain": "3.1.7",
+  "files": {
+    "api/include/dx12/ffx_api_dx12.h": "c9afbc3c4c673723e9e5369a666f0ff54560543b5a93537f8ff453bf1c3bf530",
+    "api/include/ffx_api.h": "4d9dcf243ef5efbf03340a02f16b51a22053243a22e8a9a0b3ce91c26982b4bf",
+    "api/include/ffx_api_types.h": "53f07c113a9ba493f297656e4481b6539aed0afc9f3cc8da682aa477d270c46c",
+    "framegeneration/include/dx12/ffx_api_framegeneration_dx12.h": "8ddb1cb78f83caf3598509df4968e84c851504cd6c00d9923261a5fc2c7ef0ed",
+    "framegeneration/include/ffx_framegeneration.h": "bc78a18aa95f5157b4699b0602700592b624788c5bc55d1762cb46a1b6557ca1",
+    "framegeneration/include/ffx_framegeneration_api_types.h": "396596af3df63310674e8036abd2ad0fcd061e61334e7a2c76653a2be3c686b4",
+    "signedbin/amd_fidelityfx_framegeneration_dx12.dll": "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
+    "signedbin/amd_fidelityfx_upscaler_dx12.dll": "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
+    "upscalers/include/ffx_upscale.h": "13091e7fe5fd9c82b1fb7c044b9f08f664d9653f599d2ea500738709236fca4d"
+  }
+}

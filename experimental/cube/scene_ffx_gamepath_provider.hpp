@@ -1,6 +1,5 @@
 #pragma once
-#include "../../src/vendor/fsr-sdk-2.3.0/upscalers/include/ffx_upscale.h"
-#include "../../src/vendor/fsr-sdk-2.3.0/api/include/dx12/ffx_api_dx12.h"
+#include "fsr_upscale_api.hpp"
 #include "fsr4_ffx_status.hpp"
 // WineForge-Internal: fsr-lab/direct-ffx-scene-provider-v1.
 struct SceneFFX {
@@ -9,6 +8,9 @@ struct SceneFFX {
  uint64_t selected=0;int32_t phaseCount=0;unsigned frames=0,resets=0,creates=0,destroys=0;float jx=0,jy=0;
  bool ours=false;std::string label;WfFsr4Status last{};
  void init(ID3D12Device* device){
+#ifdef WF_FSR_SDK_240
+  printf("SCENE_SDK upscaler_headers=%x\n",unsigned(FFX_UPSCALER_VERSION));
+#endif
   frames=0;resets=0;last={};selected=0;label.clear();
   char choice[32]{};need(GetEnvironmentVariableA("WF_CUBE_PROVIDER",choice,32)>0,"explicit provider selection");
   ours=strcmp(choice,"fsr4")==0;need(ours||strcmp(choice,"original31")==0,"known provider selection");

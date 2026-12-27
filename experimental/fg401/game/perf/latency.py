@@ -16,11 +16,11 @@ smoke,need=fixture.smoke,fixture.need
 
 def pacing(log,env,expected):
     """A requested mode isn't proof that the swapchain accepted it."""
-    need(expected in ('default','even') and
-         env.get('METAL_FG_AMD_PACING')==('even' if expected=='even' else None),
+    need(expected in ('default','even','set-a','set-b','fence') and
+         env.get('METAL_FG_AMD_PACING')==(None if expected=='default' else expected),
          'unexpected pacing request')
     records=[s.strip() for s in log.splitlines() if s.startswith('FG_PACING')]
-    mode='FG_PACING mode=even rc=0' if expected=='even' else 'FG_PACING mode=default'
+    mode='FG_PACING mode=default' if expected=='default' else f'FG_PACING mode={expected} rc=0'
     need(len(records)==2 and records[1]==mode,'missing, duplicate or rejected AMD pacing '+str(records[:3]))
     match=re.fullmatch(r'FG_PACING_SWAPCHAIN query=0 version=(\d+(?:\.\d+)+)',records[0])
     need(match,'missing AMD swapchain version')
@@ -61,7 +61,7 @@ def instrument(source,cap,budget,clouds=0):
 def summarize(rows,cap,count=None,adaptive=False):
     keys='i cap start returned released before after first second'.split()
     count=smoke.COUNT if count is None else count
-    limit=1200 if len(smoke.QUALITY_PROFILES)==1 else 360
+    limit=3072 if len(smoke.QUALITY_PROFILES)==1 else 360
     need(12<=count<=limit and len(rows)==count*len(smoke.QUALITY_PROFILES),'incomplete latency run')
     samples=[]
     budgets='budget' in rows[0]

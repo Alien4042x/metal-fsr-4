@@ -5,7 +5,8 @@ from pathlib import Path
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
 OUT=ROOT/'.local/fg401'
-SDK=ROOT/'src/vendor/fsr-sdk-2.3.0/signedbin'
+# Historical input for shader comparison only. The submodule now ships FG 4.0.2.
+SDK=OUT/'sdk'
 FG='amd_fidelityfx_framegeneration_dx12.dll'
 LOADER='amd_fidelityfx_loader_dx12.dll'
 SPECS=json.loads((HERE/'shader_manifest.json').read_text())

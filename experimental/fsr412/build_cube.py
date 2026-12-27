@@ -22,12 +22,14 @@ def opaque(src):
         b').xyzz, uint2(',b'), 1.0f), uint2(')
 
 
-def build_loader(work):
+def build_loader(work,stamps=False,sdk240=None):
     loader=work/'amd_fidelityfx_loader_dx12.dll'
     cxx=os.environ.get('MINGW_CXX',str(Path.home()/'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
     cfg=json.loads((ROOT/'.local/fg401/inputs.json').read_text())
     subprocess.run([cxx,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-shared',
+                    *(['-DWF_FSR_SDK_240','-I',sdk240] if sdk240 else []),
                     '-DFSR4_PROVIDER_INLINE_HELPER=1','-DWF_FSR412_LITE=1','-static',
+                    *(['-DWF_FSR412_TRANSFER_STAMPS'] if stamps else []),
                     '-static-libstdc++','-static-libgcc','-I','src/runtime','-I','src/bridge',
                     'src/runtime/fsr4_ffx_provider.cpp','src/bridge/context_native_dll.cpp',
                     'src/runtime/fsr4_full_metal_dll.cpp','-o',loader,'-ld3d12','-ldxgi','-ldxguid'],
@@ -39,8 +41,11 @@ def build_loader(work):
     return loader
 
 
-def build(out,kcd=False):
+def build(out,kcd=False,stamps=False,sdk240=None):
     out=out.resolve()
+    if stamps:
+        need(kcd and out not in ((BASE/'kcd').resolve(),(BASE/'cube').resolve()),
+             'transfer stamps require --kcd and a private --out')
     if kcd:
         need(out.resolve()!=(BASE/'cube').resolve(),'preserve measured Cube library')
     vk,_,meta=load(BASE)
@@ -63,13 +68,14 @@ def build(out,kcd=False):
         subprocess.run(['xcrun','clang++','-std=c++17','-arch','arm64','-O3','-fobjc-arc',
             '-fvisibility=hidden','-dynamiclib','-Wall','-Wextra','-Werror','-DWF_FSR412_CUBE',
             *(['-DWF_FSR412_KCD'] if kcd else []),
+            *(['-DWF_FSR412_TRANSFER_STAMPS'] if stamps else []),
             f'-DCUBE_GRAPH_SHA="{graph}"',f'-DCUBE_RCAS_SHA="{digest(src)}"',
             ROOT/'src/runtime/fsr4_full_metal_register_final.mm','-framework','Foundation',
             '-framework','Metal','-o',binary],check=True)
         out.mkdir(exist_ok=True)
         if kcd:
             need((BASE/'cube/rcas.metal').read_bytes()==src,'RCAS drift')
-            loader=build_loader(work)
+            loader=build_loader(work,stamps,sdk240)
             loader.replace(out/loader.name)
         else:
             (out/'rcas.metal').write_bytes(src)
@@ -81,5 +87,6 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out',type=Path)
     parser.add_argument('--kcd',action='store_true')
+    parser.add_argument('--transfer-stamps',action='store_true',help='instrument the Cube bridge for --gpu-timeline')
     args=parser.parse_args()
-    build(args.out or BASE/('kcd' if args.kcd else 'cube'),args.kcd)
+    build(args.out or BASE/('kcd' if args.kcd else 'cube'),args.kcd,args.transfer_stamps)

@@ -19,6 +19,9 @@ need = app.need
 EXE = 'profile-cube.exe'
 COUNT = 46
 LIVE_START = False
+WIN11_CUBE = False
+SDK240 = None
+ML_VERSION = '4.0.1'
 DIAGNOSTICS = False
 FIXTURE = Path(__file__).resolve().parent
 LIMIT = 240
@@ -75,6 +78,7 @@ def build_scene(output, profiles):
         source = kcd_source(source, profiles)
     cxx = os.environ.get('MINGW_CXX', str(Path.home() / 'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
     subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-municode',
+                    *(['-DWF_FSR_SDK_240','-DWF_FG402_CUBE','-I',SDK240] if SDK240 else []),
                     '-DWF_CUBE_CADENCE', '-I', app.PROJECT / 'src/runtime',
                     '-I', app.PROJECT / 'experimental/cube', '-x', 'c++', '-', '-o', output,
                     '-ld3d12', '-ldxgi', '-ldxguid', '-ld3dcompiler', '-lpsapi'],
@@ -149,6 +153,9 @@ def run_smoke(run, cfg, dry, profiles):
 
     try:
         execute(['wineboot.exe', '-i'], 'boot.log', env, 45)
+        if WIN11_CUBE:
+            execute(['reg.exe','add',r'HKCU\Software\Wine\AppDefaults'+chr(92)+EXE,
+                     '/v','Version','/d','win11','/f'], 'version.log',env,30)
         execute([fx / EXE], 'game.log', validate(run, cfg, fx, env, profiles), LIMIT + 60)
     finally:
         if prefix.is_dir() and not prefix.is_symlink():
@@ -196,8 +203,19 @@ def verify(run, kcd=False, quality=False, *, fg316=False):
          'runtime failure, inspect dxgi.log and game.log')
     skipped=0
     if not fg316:
+        camera=record.get('environment',{}).get('METAL_FG401_CAMERA','static-test')
+        need(camera in ('static-test','kcd2'), 'unrecognized camera mode')
+        if camera=='kcd2':
+            need('camera=static-test' not in trace and 'CAMERA_PAYLOAD id=0 ' in trace
+                 and 'PREPARE id=0 camera=kcd2 hudless=1' in trace and 'CAMERA_MISS ' not in trace,
+                 'current frame camera did not reach FG')
+        need(ML_VERSION in ('4.0.1','4.0.2'), 'unrecognized provider target')
+        expected_id='f600000001000002' if ML_VERSION=='4.0.2' else 'f600000081000001'
+        if ML_VERSION=='4.0.2':
+            need('FG402_VERIFIED id='+expected_id+' name=4.0.2' in game
+                 and 'FG401_VERIFIED' not in game, 'wrong active SDK provider')
         for marker in ('SWAP_READY sdk=1 queue=1', f'display=3440x1440 render={profiles[0][1]}x{profiles[0][2]}',
-                       'camera=static-test', 'CONTEXT version=4.0.1 id=f600000081000001',
+                       'camera='+camera, f'CONTEXT version={ML_VERSION} id={expected_id}',
                        'shaders=78', 'mode=fast', 'hudless=1'):
             need(marker in trace, 'missing DXGI evidence ' + marker)
         if record.get('live_start'):
@@ -247,7 +265,7 @@ def verify(run, kcd=False, quality=False, *, fg316=False):
         need((int(frame['reset']), int(frame['context_creates']), int(frame['context_destroys']),
               int(frame['generated_callbacks'])) == (int(local == 0), phase+1, phase, max(0,i+1-skipped)),
              f'wrong context transition or FG callbacks at frame {i}')
-    provider='amd316' if fg316 else 'amd401'
+    provider='amd316' if fg316 else 'amd'+ML_VERSION.replace('.','')
     previous = -1
     for i, row in enumerate(rows(run / 'cadence.csv', total)):
         _, width, height = profiles[i // COUNT]
@@ -259,7 +277,7 @@ def verify(run, kcd=False, quality=False, *, fg316=False):
              int(row['generated']) == max(0,i+1-skipped) and int(row['time_us']) > previous,
              f'capture, generation or timing mismatch at frame {i}')
         previous = int(row['time_us'])
-    label='3.1.6' if fg316 else '4.0.1 fast'
+    label='3.1.6' if fg316 else ML_VERSION+' fast'
     print(f'Verified FG {label}, {len(profiles)} profile(s), {total} inputs, {2*total-skipped} DXGI presents, {skipped} during warmup. '
           f'Apple HUD log records: {game.count("metal-HUD: ")}.')
 

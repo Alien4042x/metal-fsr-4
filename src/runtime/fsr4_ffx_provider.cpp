@@ -11,7 +11,6 @@
 #include "fsr4_d3d12_context.hpp"
 #include "fsr4_ffx_status.hpp"
 #include "fsr_adapter_trace.hpp"
-#include "../vendor/fsr-sdk-2.3.0/api/include/dx12/ffx_api_dx12.h"
 
 namespace {
 constexpr auto& versionName=wfFsr4VersionName;

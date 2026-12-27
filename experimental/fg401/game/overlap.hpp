@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 // The benchmark and the opt-in game build share the same single-flight worker.
 namespace wfGame401::bench {
 #ifdef WF_FG401_CUBE_TIMING
@@ -70,6 +71,17 @@ class Worker {
 #endif
     using Fence=Microsoft::WRL::ComPtr<ID3D12Fence>;
     Fence cpu,mid;
+    // The D3D12 gate also gets signalled on failure to unblock the queue.
+    // Only publish a successful Metal completion to the pacing policy.
+    const std::shared_ptr<MetalProgress> completedMetal=std::make_shared<MetalProgress>();
+    const bool firstStage=[]{
+        char flag[12]{};
+        const auto n=GetEnvironmentVariableA("METAL_FG_HANDOFF",flag,sizeof(flag));
+#ifdef WF_FG402_CUBE
+        if(n==10 && !std::strcmp(flag,"first-park"))return true;
+#endif
+        return n==5 && !std::strcmp(flag,"first");
+    }();
     HANDLE begin=nullptr,finished=nullptr,event=nullptr;
     std::thread thread;
     std::atomic<bool> stop{false};
@@ -103,12 +115,19 @@ class Worker {
         t.native(true);
         const auto middle=Clock::now();
         check(cpu->Signal(epoch*2-1),"early Metal complete");
+        // This releases only CPU input pacing. The remaining Metal work,
+        // the D3D12 tail and the SDK output fence stay ordered as before.
+        if(firstStage)completedMetal->publish(epoch);
+        if(MetalProgress::adaptive(epoch))
+            completedMetal->sample(epoch,std::chrono::duration_cast<std::chrono::microseconds>(
+                middle-entered).count(),f.stage[0].gpu);
         wait(mid.Get(),epoch,"middle event");
         f.middleMs=elapsed(middle,Clock::now())*1000;
         t.native(false);
         InterlockedIncrement(&s.nativeCalls);
         f.boundary=Clock::now();
         check(cpu->Signal(epoch*2),"late Metal complete");
+        if(!firstStage)completedMetal->publish(epoch);
 #ifdef WF_FG401_CUBE_TIMING
         const auto signaled=Clock::now();
 #endif
@@ -164,6 +183,14 @@ class Worker {
         begin=finished=event=nullptr;
     }
 public:
+    MetalHandoff handoff(uint64_t id){
+        // The proxy drops its lock before polling. Retain the counter, never
+        // a reference to a job that may be retired by the next Present.
+        std::unique_lock<std::mutex> guard(lifecycle,std::try_to_lock);
+        if(!guard || !busy || failed() || frame!=id || !cpu)return {};
+        return {completedMetal,epoch,firstStage,
+                std::chrono::duration_cast<std::chrono::microseconds>(entered.time_since_epoch()).count()};
+    }
     bool failed()const{return poisoned.load(std::memory_order_acquire);}
     bool post(TailTrial& t,ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists,uint64_t id){
         std::lock_guard<std::mutex> lock(lifecycle);
@@ -221,12 +248,12 @@ public:
         return true;
     }
 private:
-    void retire(Triplet& triplet){
+    void retire(Triplet& triplet,bool signaled=false){
         if(!busy)return;
 #ifdef WF_FG401_CUBE_TIMING
         const auto start=Clock::now();
 #endif
-        if(WaitForSingleObject(finished,15000)!=WAIT_OBJECT_0){
+        if(!signaled && WaitForSingleObject(finished,15000)!=WAIT_OBJECT_0){
             poisoned.store(true);
             log("ERROR async_worker=retire_timeout");
             throw std::runtime_error("worker timeout");
@@ -242,6 +269,16 @@ private:
 #endif
     }
 public:
+    // The application can still be submitting commands. Never wait here
+    // for a previous frame which may depend on the submission thread.
+    bool tryReap(Triplet& triplet){
+        std::unique_lock<std::mutex> lock(lifecycle,std::try_to_lock);
+        if(!lock || failed() || serial || stop.load())return false;
+        if(!busy)return true;
+        if(WaitForSingleObject(finished,0)!=WAIT_OBJECT_0)return false;
+        retire(triplet,true);
+        return !failed();
+    }
     void reap(Triplet& triplet){
         std::lock_guard<std::mutex> lock(lifecycle);
         retire(triplet);

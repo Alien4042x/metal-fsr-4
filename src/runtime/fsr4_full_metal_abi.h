@@ -1,6 +1,9 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+// Only op=0 uses params.reserved to negotiate a mapping lifetime. A peer
+// that does not understand the request never returns the distinct reply.
+constexpr uint32_t wfMapRequest=0x57464d31, wfMapAccepted=0x57464d32;
 // Fixed-width process-local synchronous PE/Unix ABI; no COM/Metal pointer crosses it.
 struct Fsr4FrameParams {
  uint32_t width,height,renderWidth,renderHeight;

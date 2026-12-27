@@ -9,6 +9,18 @@ def check(ok,message):
         raise ValueError(message)
 
 
+def ordered_hud_edits():
+    return [
+        ('   finish();\n   check(hudAllocator->Reset()',
+         '   if(asyncHud){submitWithoutDrain();}else{finish();}\n   check(hudAllocator->Reset()'),
+        ('encodeMs=elapsed(t0,Clock::now())*1000;finish();',
+         '''encodeMs=elapsed(t0,Clock::now())*1000;
+  if(asyncHud)need(pending&&list!=hudList,"missing ordered HUD list");
+  finish();
+  if(asyncHud)puts("HUD_ORDERED scene_then_hud=1");'''),
+    ]
+
+
 def instrument(src):
     edits=[
         (' void frame(float angle,',Path(__file__).with_name('preinput.hpp').read_text()+'\n void frame(float angle,'),
@@ -17,13 +29,7 @@ def instrument(src):
   mv.BlendState.RenderTarget[1]=mv.BlendState.RenderTarget[0];
   mv.BlendState.RenderTarget[0].RenderTargetWriteMask=0;
   check(d->CreateGraphicsPipelineState(&mv,IID_PPV_ARGS(&motionOnly)),"preserve sky");keep(motionOnly);'''),
-        ('   finish();\n   check(hudAllocator->Reset()',
-         '   if(asyncHud){submitWithoutDrain();}else{finish();}\n   check(hudAllocator->Reset()'),
-        ('encodeMs=elapsed(t0,Clock::now())*1000;finish();',
-         '''encodeMs=elapsed(t0,Clock::now())*1000;
-  if(asyncHud)need(pending&&list!=hudList,"missing ordered HUD list");
-  finish();
-  if(asyncHud)puts("HUD_ORDERED scene_then_hud=1");'''),
+        *ordered_hud_edits(),
         ('fsr.jitter();if(fsr.frames==0)','if(!earlySky){fsr.jitter();}if(fsr.frames==0)'),
         ('list->Reset(allocator,cubePSO)','list->Reset(allocator,earlySky?motionOnly:cubePSO)'),
         ('list->ClearRenderTargetView(cr,bg,0,nullptr);list->ClearRenderTargetView(mr,',

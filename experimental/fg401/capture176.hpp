@@ -1,5 +1,6 @@
 #pragma once
 #include "group_list.hpp"
+#include "tail/abi.hpp"
 #include <map>
 #include <wrl/client.h>
 
@@ -155,8 +156,8 @@ struct FgCapture176 {
   const UINT64 offset=cbv-it->first;
   if(offset>it->second.bytes-constantBytes||offset%256)return false;
   cb={it->second.buffer,offset,constantBytes};
-  return scratch.buffer&&scratch.bytes==232915648&&
-         (initializer.buffer?initializer.bytes==10657152:odd);
+  return scratch.buffer&&scratch.bytes==tail401::scratchSize&&
+         (initializer.buffer?initializer.bytes==tail401::weightsSize:odd);
  }
  bool allocate(Slice& dst,UINT64 bytes){
   D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_READBACK;

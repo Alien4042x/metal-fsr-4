@@ -1,7 +1,6 @@
 #include "fsr4_d3d12_context.hpp"
 #include "lab_native_frame_callback.hpp"
 #include "fsr_d3d12_texture_views.hpp"
-#include "../vendor/fsr-sdk-2.3.0/api/include/dx12/ffx_api_dx12.h"
 #include <array>
 #include <cmath>
 #include <stdexcept>

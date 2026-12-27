@@ -1,5 +1,5 @@
 #pragma once
-#ifdef WF_FG401_CUBE_TIMING
+#if defined(WF_FG401_CUBE_TIMING) || defined(WF_FG401_ASYNC)
 #include <cstring>
 
 namespace wfGame401::bench {
@@ -34,6 +34,13 @@ public:
             return unavailable("queue_type",E_INVALIDARG);
         auto hr=q->GetTimestampFrequency(&frequency);
         if(FAILED(hr)||!frequency)return unavailable("frequency",hr);
+#ifdef WF_FG401_ASYNC
+        // A separate graphics queue brackets the following scene. The
+        // analyzer must verify the time bases before intersecting intervals.
+        UINT64 gpu=0,cpu=0;
+        auto rc=q->GetClockCalibration(&gpu,&cpu);
+        log("COMPUTE_CLOCK hr=%08lx gpu=%llu cpu=%llu",static_cast<unsigned long>(rc),gpu,cpu);
+#endif
         D3D12_QUERY_HEAP_DESC queries{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,count,0};
         hr=device->CreateQueryHeap(&queries,IID_PPV_ARGS(heap.GetAddressOf()));
         if(FAILED(hr)||!heap)return unavailable("query_heap",hr);

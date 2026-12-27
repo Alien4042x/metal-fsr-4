@@ -2,7 +2,7 @@
 #include <memory>
 #include <string>
 #include <d3d12.h>
-#include "../vendor/fsr-sdk-2.3.0/upscalers/include/ffx_upscale.h"
+#include "fsr_upscale_api.hpp"
 
 // WineForge-Internal: fsr4/context-owned-game-resources-v1.
 // Caller must serialize the context's GPU work and complete it before destroy,

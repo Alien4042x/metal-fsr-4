@@ -7,6 +7,9 @@
 static void check(HRESULT h,const char* message){if(FAILED(h)){fprintf(stderr,"FAIL BRIDGE_HRESULT reason=%s hr=0x%08lx\n",message,static_cast<unsigned long>(h));fflush(stderr);throw std::runtime_error(message);}}
 static void need(bool v,const char* message){if(!v)throw std::runtime_error(message);}
 #include "dll_native_split.hpp"
+#ifdef WF_FSR412_TRANSFER_STAMPS
+#include "../../experimental/fsr412/transfer_stamps.hpp"
+#endif
 #include "fg_queue_mode.hpp"
 #include "fsr4_ffx_status.hpp"
 #if defined(FSR4_PROVIDER_INLINE_HELPER)
@@ -24,10 +27,46 @@ class DllNativeTransport {
  FullMetalArgs args{};ID3D12Resource* inputs[4]{};ID3D12Resource* output=nullptr;
  D3D12_RESOURCE_DESC descriptions[5]{};D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[5]{};UINT64 capacities[5]{};
  std::unique_ptr<DllNativeSplit> split;
+ bool persistent=false,mapped=false;
+ void mapFrame(){
+  if(!mapped){
+   try{
+    for(unsigned i=0;i<5;++i){
+     void* p=nullptr;
+     D3D12_RANGE read{0,i==4?0:SIZE_T(capacities[i])};
+     check((i==4?output:inputs[i])->Map(0,&read,&p),"native map");
+     if(i==4){args.output=uintptr_t(p);args.outputBytes=capacities[i];}
+     else {args.input[i]=uintptr_t(p);args.inputBytes[i]=capacities[i];}
+    }
+    mapped=true;
+   }catch(...){unmapFrame(false);throw;}
+  }
+  for(unsigned i=0;i<4;++i)args.params.pitch[i]=fp[i].Footprint.RowPitch;
+  args.params.outputPitch=fp[4].Footprint.RowPitch;
+ }
+ void unmapFrame(bool written){
+  D3D12_RANGE none{},changed{0,written?SIZE_T(capacities[4]):0};
+  for(unsigned i=0;i<4;++i)if(args.input[i]){
+   inputs[i]->Unmap(0,&none);args.input[i]=0;
+  }
+  if(args.output){output->Unmap(0,&changed);args.output=0;}
+  mapped=false;
+ }
+#ifdef WF_FSR412_TRANSFER_STAMPS
+ TransferStamps stamps;
+#endif
  std::array<ID3D12Resource*,5> retained{};
  unsigned frames=0;void** queueTable=nullptr;void* originalExecute=nullptr;
  void finishPrevious(){
-  if(split){if(!split->abandoned)split->completion();split.reset();for(auto& r:retained){if(r)r->Release();r=nullptr;}}
+  if(split){
+   if(!split->abandoned)split->completion();
+   if(persistent&&split->submitted)
+    need(split->completed&&split->fence->GetCompletedValue()==2,"shared frame still in use");
+#ifdef WF_FSR412_TRANSFER_STAMPS
+   if(split->completed)stamps.report(frames);
+#endif
+   split.reset();for(auto& r:retained){if(r)r->Release();r=nullptr;}
+  }
  }
  ID3D12Resource* buffer(UINT64 size,D3D12_HEAP_TYPE type){
   D3D12_HEAP_PROPERTIES h{};h.Type=type;h.CreationNodeMask=h.VisibleNodeMask=1;
@@ -68,12 +107,22 @@ class DllNativeTransport {
 #endif
   args.version=1;args.size=sizeof(args);args.maxWidth=maxW;args.maxHeight=maxH;
   args.modelVersion=0;
+#ifdef WF_FSR412_LITE
+  args.params.reserved=wfMapRequest;
+#endif
   int rc=call(path,&args);need(rc==0&&args.completed,"native context init");
+#ifdef WF_FSR412_LITE
+  persistent=args.params.reserved==wfMapAccepted;
+  if(persistent)puts("TRANSFER_MAP lifetime=context");
+#endif
   try{
    need(wfFsr4MatchesModel(args.modelVersion),"FSR provider/native model mismatch");
    installQueueObserver();
   }catch(...){args.op=2;call(nullptr,&args);throw;}
   initialized=true;owner=this;
+#ifdef WF_FSR_SDK_240
+  printf("LOADER_SDK upscaler_headers=%x\n",unsigned(FFX_UPSCALER_VERSION));
+#endif
   const auto tag=args.modelVersion ? args.modelVersion : wfFsr4ModelVersion;
   printf("DLL_NATIVE_READY own_transport=1 scene_callback=0 model=%u.%u.%u lazy=1 verified=%u\n",
          tag>>16,(tag>>8)&255u,tag&255u,unsigned(args.modelVersion!=0));
@@ -85,7 +134,10 @@ public:
   std::lock_guard<std::mutex> lock(ownerMutex);
   if(!initialized){if(module)FreeLibrary(module);return;}
   try{finishPrevious();if(queueTable){DWORD protection,old;need(VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&protection)!=0,"restore queue access");queueTable[10]=originalExecute;need(VirtualProtect(queueTable+10,sizeof(void*),protection,&old)!=0,"restore queue protection");DllNativeSplit::queueOriginal=nullptr;}
-   args.op=2;need(call(nullptr,&args)==0&&args.completed,"native close");for(auto r:inputs)if(r)r->Release();if(output)output->Release();if(module)FreeLibrary(module);owner=nullptr;
+   args.op=2;need(call(nullptr,&args)==0&&args.completed,"native close");
+   // Release all Metal views before their backing D3D12 allocations.
+   if(mapped)unmapFrame(true);
+   for(auto r:inputs)if(r)r->Release();if(output)output->Release();if(module)FreeLibrary(module);owner=nullptr;
    }catch(...){puts("BRIDGE_TRANSPORT_TEARDOWN_DEGRADED reason=exception_during_teardown (was ExitProcess(84); restoring queue hook and unloading helper best-effort)");try{if(queueTable){DWORD p,o;VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&p);queueTable[10]=originalExecute;VirtualProtect(queueTable+10,sizeof(void*),p,&o);DllNativeSplit::queueOriginal=nullptr;}}catch(...){}try{if(call){args.op=2;call(nullptr,&args);}}catch(...){}if(module)FreeLibrary(module);owner=nullptr;}
  }
  bool record(ID3D12GraphicsCommandList* list,const LabNativeFramePacket& packet){
@@ -101,14 +153,38 @@ public:
    auto desc=packet.resources[i]->GetDesc();UINT64 size=0;descriptions[i]=desc;d->GetCopyableFootprints(&desc,0,1,0,&fp[i],nullptr,nullptr,&size);if(i==1&&desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS)need(fp[i].Footprint.Format==DXGI_FORMAT_R32_TYPELESS,"D32S8 depth-plane footprint");size=UINT64(fp[i].Footprint.RowPitch)*fp[i].Footprint.Height;capacities[i]=(size+4095)&~UINT64(4095);need(capacities[i]&&capacities[i]<=80ull*1024*1024,"transport cap");total+=capacities[i];if(i<4)inputs[i]=buffer(capacities[i],D3D12_HEAP_TYPE_READBACK);else output=buffer(capacities[i],D3D12_HEAP_TYPE_UPLOAD);}need(total<=192ull*1024*1024,"total transport cap");}
   for(unsigned i=0;i<5;++i){if(i==3&&!packet.resources[i]){if(descriptions[i].Width)return false;continue;}auto desc=packet.resources[i]->GetDesc();if(desc.Width!=descriptions[i].Width||desc.Height!=descriptions[i].Height||desc.Format!=descriptions[i].Format)return false;}
   for(unsigned i=0;i<5;++i){retained[i]=packet.resources[i];if(retained[i])retained[i]->AddRef();}
+#ifdef WF_FSR412_TRANSFER_STAMPS
+  if(!stamps.heap)stamps.init(d,buffer(24,D3D12_HEAP_TYPE_READBACK));
+  stamps.mark(list,0);
+#endif
   for(unsigned i=0;i<4;++i){auto r=packet.resources[i];if(!r)continue;barrier(list,r,packet.states[i],D3D12_RESOURCE_STATE_COPY_SOURCE);D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=r;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;to.pResource=inputs[i];to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint=fp[i];list->CopyTextureRegion(&to,0,0,0,&from,nullptr);barrier(list,r,D3D12_RESOURCE_STATE_COPY_SOURCE,packet.states[i]);}
+#ifdef WF_FSR412_TRANSFER_STAMPS
+  stamps.mark(list,1);
+#endif
   split=std::make_unique<DllNativeSplit>(d,list,[this,packet](){
-   args.op=1;args.frame=frames;args.params=packet.params;D3D12_RANGE empty{};
-   for(unsigned i=0;i<4;++i){void* p=nullptr;D3D12_RANGE read{0,SIZE_T(capacities[i])};check(inputs[i]->Map(0,&read,&p),"native input map");args.input[i]=uintptr_t(p);args.inputBytes[i]=capacities[i];args.params.pitch[i]=fp[i].Footprint.RowPitch;}
-   void* p=nullptr;check(output->Map(0,&empty,&p),"native output map");args.output=uintptr_t(p);args.outputBytes=capacities[4];args.params.outputPitch=fp[4].Footprint.RowPitch;
-    int rc=call(nullptr,&args);if(args.pending||rc||!args.completed||!args.validated){printf("FAIL DLL_NATIVE rc=%d detail=%s (upscaled frame skipped, process continues)\n",rc,args.error);for(auto r:inputs)r->Unmap(0,&empty);output->Unmap(0,&empty);return;}
-   for(auto r:inputs)r->Unmap(0,&empty);D3D12_RANGE written{0,SIZE_T(capacities[4])};output->Unmap(0,&written);++frames;printf("DLL_NATIVE_FRAME frame=%u gpu_ms=%.6f\n",frames,args.gpuMs);
+#ifdef WF_FSR412_TRANSFER_STAMPS
+   stamps.entered=DllNativeSplit::CpuTimes::now();
+#endif
+   args.op=1;args.frame=frames;args.params=packet.params;mapFrame();
+#ifdef WF_FSR412_TRANSFER_STAMPS
+   stamps.mapped=DllNativeSplit::CpuTimes::now();
+#endif
+   int rc=call(nullptr,&args);
+#ifdef WF_FSR412_TRANSFER_STAMPS
+   stamps.returned=DllNativeSplit::CpuTimes::now();
+#endif
+   bool ok=!args.pending&&!rc&&args.completed&&args.validated;
+   if(!persistent)unmapFrame(ok);
+   if(!ok){printf("FAIL DLL_NATIVE rc=%d detail=%s (upscaled frame skipped, process continues)\n",rc,args.error);return;}
+#ifdef WF_FSR412_TRANSFER_STAMPS
+   stamps.unmapped=DllNativeSplit::CpuTimes::now();
+#endif
+   ++frames;printf("DLL_NATIVE_FRAME frame=%u gpu_ms=%.6f\n",frames,args.gpuMs);
   });
-  auto r=packet.resources[4];barrier(list,r,packet.states[4],D3D12_RESOURCE_STATE_COPY_DEST);D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=output;from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;from.PlacedFootprint=fp[4];to.pResource=r;to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;D3D12_BOX box{0,0,0,packet.params.width,packet.params.height,1};list->CopyTextureRegion(&to,0,0,0,&from,&box);barrier(list,r,D3D12_RESOURCE_STATE_COPY_DEST,packet.states[4]);return true;
+#ifdef WF_FSR412_TRANSFER_STAMPS
+  stamps.mark(split->tail,2);
+#endif
+  auto r=packet.resources[4];barrier(list,r,packet.states[4],D3D12_RESOURCE_STATE_COPY_DEST);D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=output;from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;from.PlacedFootprint=fp[4];to.pResource=r;to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;D3D12_BOX box{0,0,0,packet.params.width,packet.params.height,1};list->CopyTextureRegion(&to,0,0,0,&from,&box);barrier(list,r,D3D12_RESOURCE_STATE_COPY_DEST,packet.states[4]);
+  return true;
  }
 };

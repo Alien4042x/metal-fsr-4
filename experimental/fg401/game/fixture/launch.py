@@ -46,10 +46,10 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def inputs():
+def common_inputs():
     raw = json.loads((probe.OUT / 'inputs.json').read_text())
     cfg = {k: Path(raw[k]).resolve(strict=True)
-           for k in ('runtime', 'd3dmetal', 'native', 'loader', 'driver', 'assets', 'shaders')}
+           for k in ('runtime', 'd3dmetal', 'native', 'loader', 'assets')}
     for name in ('wine', 'wineserver', 'wine-bin'):
         path = cfg['runtime'] / 'bin' / name
         need(path.is_file() and os.access(path, os.X_OK), f'missing executable {path}')
@@ -57,6 +57,13 @@ def inputs():
                  cfg['assets'] / 'shaders/fsr4_metal_temporal.metal',
                  cfg['assets'] / 'shaders/wine_temporal_batch_convolutions.metal'):
         need(path.is_file() and path.stat().st_size, f'missing or empty input {path}')
+    return cfg
+
+
+def inputs():
+    cfg = common_inputs()
+    raw = json.loads((probe.OUT / 'inputs.json').read_text())
+    cfg.update({k: Path(raw[k]).resolve(strict=True) for k in ('driver', 'shaders')})
     probe.checked(FG, probe.SPECS['provider_sha256'])
     probe.checked(cfg['driver'], probe.DRIVER)
     need(cfg['driver'].name == 'amdxcffx64.dll', 'wrong driver basename')

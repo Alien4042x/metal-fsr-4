@@ -78,10 +78,14 @@ static bool isAmdShaderCaller(void* returnAddress) {
                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                              reinterpret_cast<LPCWSTR>(returnAddress), &caller))
         return false;
+#ifdef WF_FG402_CUBE
+    return caller==GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll");
+#else
     wchar_t name[4096]{};
     if (!GetModuleFileNameW(caller, name, 4096)) return false;
     const wchar_t* base = std::wcsrchr(name, L'\\');
     return _wcsicmp(base ? base + 1 : name, L"amdxcffx64.dll") == 0;
+#endif
 }
 
 static HRESULT STDMETHODCALLTYPE intercept(ID3D12Device* device,
@@ -98,8 +102,13 @@ static HRESULT STDMETHODCALLTYPE intercept(ID3D12Device* device,
         if (candidate.originalSize == desc->CS.BytecodeLength &&
             std::strcmp(candidate.sourceHash, source) == 0) { entry = &candidate; break; }
     if (!entry) {
+#ifdef WF_FG402_CUBE
+        std::fprintf(stderr, "FG402 unexpected shader %s\n",source);
+        return E_FAIL;
+#else
         std::fprintf(stderr, "METAL_FG401 unknown AMD shader %s; forwarding unchanged\n", source);
         return next(device, desc, iid, out);
+#endif
     }
     auto compile=[&](const D3D12_COMPUTE_PIPELINE_STATE_DESC* input){
         HRESULT hr=next(device,input,iid,out);
@@ -198,7 +207,12 @@ static bool prepare(ID3D12Device* device) {
     hookedTable = table;
     DWORD ignored = 0;
     VirtualProtect(table + 11, sizeof(void*), previous, &ignored);
-    std::fprintf(stderr, "METAL_FG401 project shader cache installed entries=194 replacements=78\n");
+#ifdef WF_FG402_CUBE
+    auto adapter=GetModuleHandleW(L"amdxc64.dll");
+    auto enable=adapter?reinterpret_cast<BOOL(WINAPI*)()>(GetProcAddress(adapter,"WfCubeEnableTranslatedFp8")):nullptr;
+    if(!enable||!enable())return false;
+#endif
+    std::fprintf(stderr, "METAL_FG401 project shader cache installed entries=%u replacements=78\n",shaderCount);
     return true;
 }
 } // namespace metalFgShaderCache

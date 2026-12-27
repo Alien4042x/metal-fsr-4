@@ -7,9 +7,9 @@
 #include <map>
 #include <memory>
 #include <vector>
-#include "../vendor/fsr-sdk-2.3.0/api/include/dx12/ffx_api_dx12.h"
+#include "../vendor/fsr-sdk/api/include/dx12/ffx_api_dx12.h"
 #include "fsr_fg_camera_input.hpp"
-#include "../vendor/fsr-sdk-2.3.0/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#include "../vendor/fsr-sdk/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 
 // Forward calls to the original AMD provider and report its callbacks.
 namespace {

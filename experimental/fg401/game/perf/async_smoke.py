@@ -16,12 +16,28 @@ app, probe, smoke = cube.app, cube.probe, cube.overlap.smoke
 need = smoke.need
 
 
+def separate_pinned(game):
+    # Native stderr can interrupt a buffered Cube stdout line. Split only
+    # complete timing records and retain both lines for marker validation.
+    def split_marker(match):
+        prefix, marker, suffix = match.groups()
+        timing = prefix + suffix
+        if re.fullmatch(r'INPUT_GATE \d+ \d+ \d+',timing) or re.fullmatch(r'SCENE_AUX_TIMING frame=\d+ work_ms=\d+\.\d+ previous_aux_ms=\d+\.\d+ '
+                        r'memory_ms=\d+\.\d+ ui_ms=\d+\.\d+', timing):
+            return marker + '\n' + timing
+        return match.group()
+
+    return re.sub(r'^((?:SCENE_AUX_TIMING|INPUT_GATE) [^\r\n]*)(CUBE_PINNED zero_weights=\d+)\r?\n([^\r\n]*)(?=\r?\n|\Z)',
+                  split_marker, game, flags=re.MULTILINE)
+
+
 def samples(trace, game):
     for data in (trace, game):
         need(not re.search(r'\b(?:ERROR|ASYNC_FALLBACK)\b', data), 'runtime error or async fallback')
     need(re.findall(r'\bASYNC enabled=.*', trace) == ['ASYNC enabled=1'], 'expected one ASYNC enabled=1')
+    game = separate_pinned(game)
     for marker in ('CUBE_PINNED zero_weights=2304', 'FG_SCHEDULING async=1'):
-        need([s for s in game.splitlines() if s.startswith(marker.split()[0] + ' ')] == [marker],
+        need([s for s in game.splitlines() if marker.split()[0] + ' ' in s] == [marker],
              'expected one ' + marker)
     need('CUBE_PASS frame=' not in game, 'unexpected profiling counters')
     # The worker emits ASYNC_DONE just before each sampled DONE. Keep ordering

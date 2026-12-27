@@ -107,7 +107,44 @@ def present_lead(rows):
     return dict(sorted(counts.items()))
 
 
-def measure(folder, seconds=10, end=None, baseline=False, log_offset=0, steam_log=None, require_async=False):
+PROVIDERS = {'amd401': '4.0.1 id=f600000081000001', 'amd402': '4.0.2 id=f600000001000002'}
+
+
+def verify_provider(mode, trace):
+    check(mode in PROVIDERS, 'unsupported FG provider')
+    check(f'CONTEXT version={PROVIDERS[mode]} shaders=78 mode=fast ' in trace and
+          ' ERROR ' not in trace, 'check DXGI provider and errors')
+
+
+def check_generation(game, generated, captured, mixed):
+    check(generated == captured and 0 < generated <= game, 'inconsistent captures or generated count')
+    if mixed:
+        check(generated < game, 'not a mixed FG interval')
+    else:
+        check(generated == game, 'not a continuous 2x FG interval')
+
+
+def generation_runs(rows):
+    # Each row ends one game Present. Ignore both edges of the window:
+    # we only know whether generation changed between adjacent intervals.
+    check(len(rows)>=3, 'short generation window')
+    flags=[]
+    for a,b in zip(rows,rows[1:]):
+        def diff(k):
+            return int(b[k])-int(a[k])
+        step=diff('generated')
+        check(diff('game_ok')==1 and diff('captured')==step and step in (0,1),
+              'generation is not aligned with game frames')
+        flags.append(step)
+    return dict(stops=sum(a>b for a,b in zip(flags,flags[1:])),
+                starts=sum(a<b for a,b in zip(flags,flags[1:])),
+                consecutive_generated_pairs=sum(a==b==1 for a,b in zip(flags,flags[1:])))
+
+
+def measure(folder, seconds=10, end=None, baseline=False, log_offset=0, steam_log=None, require_async=False,
+            originals_only=False, mixed=False):
+    check(sum(map(bool, (baseline, originals_only, mixed))) <= 1 and
+          not (require_async and (baseline or originals_only)), 'conflicting measurement modes')
     check(math.isfinite(seconds) and seconds > 0, 'invalid duration')
     data = list(csv.DictReader(io.StringIO(complete(folder/'cadence.csv'))))
     check(data and all(None not in row and None not in row.values() for row in data), 'missing counters')
@@ -121,7 +158,7 @@ def measure(folder, seconds=10, end=None, baseline=False, log_offset=0, steam_lo
     check(i is not None, 'window too short')
     a = data[i]
     duration = (int(b['time_us'])-int(a['time_us']))/1e6
-    expected_mode='idle' if baseline else 'amd401'
+    expected_mode='idle' if baseline else a['mode']
     size=(int(a['render_width']),int(a['render_height']))
     check(size in ((2024,847),(1720,720),(1146,480),(2293,960)) or (baseline and size==(0,0)),
           'unknown render size')
@@ -146,14 +183,19 @@ def measure(folder, seconds=10, end=None, baseline=False, log_offset=0, steam_lo
     if baseline:
         check('SWAP_READY sdk=1 queue=1' in trace and not delta('generated'), 'active FG during baseline')
     else:
-        check('CONTEXT version=4.0.1 id=f600000081000001 shaders=78 mode=fast' in trace and
-              'metal=182 dx12=9 shared=1' in trace and ' ERROR ' not in trace and
+        verify_provider(expected_mode, trace)
+    if originals_only:
+        check(delta('game_ok')>0 and delta('dxgi_count')==delta('game_ok') and
+              not any(delta(k) for k in ('generated','captured','other_status','failures','missing')),
+              'not a continuous originals-only interval')
+    elif not baseline:
+        check('metal=182 dx12=9 shared=1' in trace and
               delta('generated')>0, 'check DXGI trace and generated count')
         # The provider remains selected in menus and while the game stops
         # supplying FSR inputs. Do not mix those intervals with 2x generation.
-        check(delta('generated') == delta('captured') == delta('game_ok') and
-              not any(delta(k) for k in ('other_status', 'failures', 'missing')),
-              'not a continuous 2x FG interval')
+        check_generation(delta('game_ok'), delta('generated'), delta('captured'), mixed)
+        check(not any(delta(k) for k in ('other_status', 'failures', 'missing')),
+              'failed present or missing scene capture')
         check(abs(delta('dxgi_count') - delta('game_ok') - delta('generated')) <= 2,
               'DXGI present count disagrees with generated frames')
     check(log_offset >= 0, 'invalid log offset')
@@ -164,9 +206,16 @@ def measure(folder, seconds=10, end=None, baseline=False, log_offset=0, steam_lo
                 start_us=int(a['time_us']), end_us=int(b['time_us']), duration_s=duration,
                 **{k: delta(k) for k in counters}, dxgi=delta('dxgi_count'), stats=delta('stats_count'),
                 game_fps=round(delta('game_ok')/duration, 2), dxgi_fps=round(delta('dxgi_count')/duration, 2),
-                sparse_durations=None if baseline else generation_time(
+                sparse_durations=None if (baseline or originals_only) else generation_time(
                     trace, int(a['generated']), int(b['generated'])),
                 hud=intervals(hud, int(a['dxgi_count']), int(b['dxgi_count'])))
+    if originals_only:
+        result['originals_only']=True
+    if mixed:
+        result['mixed']=True
+        result['generation_transitions']=generation_runs(data[i:j+1])
+        result['generated_per_original']=round(delta('generated')/delta('game_ok'),4)
+        result['without_generated']=delta('game_ok')-delta('generated')
     if require_async:
         result['compute']=compute_samples(trace,result['sparse_durations'])
         result['game_present_gaps']=cadence_gaps(data[i:j+1])
@@ -186,9 +235,13 @@ if __name__ == '__main__':
     parser.add_argument('--log-offset', type=int, default=0)
     parser.add_argument('--steam-log', type=Path)
     parser.add_argument('--require-async', action='store_true')
+    parser.add_argument('--originals-only', action='store_true',
+                        help='require an active FG provider with only original frames presented')
+    parser.add_argument('--mixed', action='store_true',
+                        help='require both generated frames and originals without generation')
     args = parser.parse_args()
     try:
         print(json.dumps(measure(args.folder, args.seconds, args.end_us, args.baseline,
-                                 args.log_offset,args.steam_log,args.require_async), indent=2))
+                                 args.log_offset,args.steam_log,args.require_async,args.originals_only,args.mixed), indent=2))
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))

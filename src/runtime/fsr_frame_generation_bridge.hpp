@@ -11,8 +11,11 @@
 #include "fsr_fg_camera_input.hpp"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-pragmas"
-#include "../vendor/fsr-sdk-2.3.0/framegeneration/include/ffx_framegeneration.h"
-#include "../vendor/fsr-sdk-2.3.0/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#ifdef WF_FG402_CUBE
+#include <framegeneration/include/dx12/ffx_api_framegeneration_dx12.h>
+#else
+#include "../vendor/fsr-sdk/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#endif
 #pragma clang diagnostic pop
 // WineForge-Internal: fsr4/shared-framegeneration-bridge-v1.
 struct FrameGenerationBridge {
@@ -38,7 +41,8 @@ struct FrameGenerationBridge {
  struct TimingScope {
   Timing& timing;FrameGenerationBridge& bridge;const char* stage;long long start,acquired;bool error=false;
   TimingScope(Timing& t,FrameGenerationBridge& b,const char* name,long long begin):timing(t),bridge(b),stage(name),start(begin),acquired(begin?Timing::now():0){}
-  ~TimingScope(){if(start)timing.record(stage,&bridge,start,acquired,Timing::now(),bridge.realCallbacks.load(),bridge.generatedCallbacks.load(),error);}
+  void finish(){if(start){timing.record(stage,&bridge,start,acquired,Timing::now(),bridge.realCallbacks.load(),bridge.generatedCallbacks.load(),error);start=0;}}
+  ~TimingScope(){finish();}
  };
 
  UINT W=0,H=0,maxRenderW=0,maxRenderH=0;
@@ -61,8 +65,21 @@ struct FrameGenerationBridge {
  uint64_t legacyProvider=0,mlProvider=0,activeProvider=0,failedProvider=0;
  bool mlCreationFailed=false;
  std::atomic<unsigned> realCallbacks{0},generatedCallbacks{0},callbackFailures{0},dispatchReports{0};
- bool requireAmd401=false;
- static constexpr uint64_t amd401Id=0xf600000081000001ull;
+ bool requireAmdMl=false;
+ static_assert(FFX_FRAMEGENERATION_VERSION==0x1000002);
+#if defined(WF_FG402_CUBE) || (!defined(WF_FG401_GAME) && !defined(WF_FG401_REFERENCE))
+ static constexpr uint32_t mlAbi=FFX_FRAMEGENERATION_VERSION;
+ static constexpr uint64_t amdMlId=0xf600000000000000ull | mlAbi;
+ static constexpr const char* mlName="4.0.2";
+ static constexpr const char* mlMode="amd402";
+#else
+ // Historical 4.0.1 controls use the same PrepareV2 layout. Keep the
+ // provider override and the requested context ABI in sync.
+ static constexpr uint32_t mlAbi=FFX_FRAMEGENERATION_MAKE_VERSION(4,0,1);
+ static constexpr uint64_t amdMlId=0xf600000080000000ull | mlAbi;
+ static constexpr const char* mlName="4.0.1";
+ static constexpr const char* mlMode="amd401";
+#endif
  void openModule(const wchar_t* dllPath){
  std::lock_guard<std::recursive_mutex> lock(hostMutex);
  if(module)return;
@@ -85,7 +102,7 @@ struct FrameGenerationBridge {
  need(query&&create&&destroy&&dispatch&&configure,"frame generation exports");
  }
  void init(ID3D12Device* device,const ffxCreateContextDescFrameGeneration& options,
-           const wchar_t* dllPath,bool async,bool strict401=false) {
+           const wchar_t* dllPath,bool async,bool strictMl=false) {
  std::lock_guard<std::recursive_mutex> lock(hostMutex);
  need(!context,"FG context initialized once");
  need(device&&dllPath&&options.displaySize.width&&options.displaySize.height&&options.maxRenderSize.width&&options.maxRenderSize.height,"FG init parameters");
@@ -101,18 +118,18 @@ struct FrameGenerationBridge {
  versions.versionIds=ids;versions.versionNames=names;need(query(nullptr,&versions.header)==0&&count<=32,"frame generation provider list");
  uint64_t selected=0;unsigned matches=0,mlMatches=0;
  mlProvider=0;
- auto is401=[](const char* name){return name&&!strncmp(name,"4.0.1",5)&&(!name[5]||name[5]==' '||name[5]=='*'||name[5]=='-'||name[5]==')');};
- for(uint64_t i=0;i<count;++i){printf("FG_PROVIDER id=%llu name=%s\n",(unsigned long long)ids[i],names[i]?names[i]:"null");if(names[i]&&strcmp(names[i],"3.1.6")==0){selected=ids[i];++matches;}if(is401(names[i])){mlProvider=ids[i];++mlMatches;}}
+ auto isTargetMl=[](const char* name){return name&&!strncmp(name,mlName,5)&&(!name[5]||name[5]==' '||name[5]=='*'||name[5]=='-'||name[5]==')');};
+ for(uint64_t i=0;i<count;++i){printf("FG_PROVIDER id=%llu name=%s\n",(unsigned long long)ids[i],names[i]?names[i]:"null");if(names[i]&&strcmp(names[i],"3.1.6")==0){selected=ids[i];++matches;}if(isTargetMl(names[i])){mlProvider=ids[i];++mlMatches;}}
  if(mlMatches!=1)mlProvider=0;
- requireAmd401=strict401;
- if(!strict401)need(matches==1,"unique analytical3.1.6 provider");
+ requireAmdMl=strictMl;
+ if(!strictMl)need(matches==1,"unique analytical3.1.6 provider");
  legacyProvider=selected;
- if(strict401){
-  need(mlProvider==amd401Id,"required AMD ML FG 4.0.1 unavailable");
+ if(strictMl){
+  need(mlProvider==amdMlId,"required AMD ML FG provider unavailable");
   selected=mlProvider;
  }
  ffxOverrideVersion version{};version.header.type=FFX_API_DESC_TYPE_OVERRIDE_VERSION;version.versionId=selected;
- ffxCreateContextDescFrameGenerationVersion abi{};abi.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION,&version.header};abi.version=FFX_FRAMEGENERATION_VERSION;
+ ffxCreateContextDescFrameGenerationVersion abi{};abi.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION,&version.header};abi.version=mlAbi;
  ffxCreateBackendDX12Desc backend{};backend.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12,&abi.header};backend.device=device;
  ffxCreateContextDescFrameGeneration desc=options;desc.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION,&backend.header};
 
@@ -121,9 +138,9 @@ struct FrameGenerationBridge {
  need(rc==0&&context,"frame generation context");
  ffxQueryGetProviderVersion actual{};actual.header.type=FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
  need(query(&context,&actual.header)==0&&actual.versionId==selected,"actual FG provider");
- if(strict401){
-  need(is401(actual.versionName),"AMD ML FG version mismatch");
-  printf("FG401_VERIFIED id=%llx name=%s\n",(unsigned long long)actual.versionId,actual.versionName);
+ if(strictMl){
+  need(isTargetMl(actual.versionName),"AMD ML FG version mismatch");
+  printf("FG40%u_VERIFIED id=%llx name=%s\n",unsigned(mlAbi&0xfff),(unsigned long long)actual.versionId,actual.versionName);
  }
  legacyCameraSupported=actual.versionName&&strcmp(actual.versionName,"3.1.6")==0;
  activeProvider=selected;providerOptions=options;providerOptions.header.pNext=nullptr;
@@ -178,8 +195,8 @@ struct FrameGenerationBridge {
  // Keep the old context until the replacement has been created and verified.
  bool selectCameraProvider(bool cameraAvailable){
   std::lock_guard<std::recursive_mutex> lock(hostMutex);
-  if(requireAmd401){
-   need(cameraAvailable&&activeProvider==amd401Id,"AMD ML FG requires a valid world camera");
+  if(requireAmdMl){
+   need(cameraAvailable&&activeProvider==amdMlId,"AMD ML FG requires a valid world camera");
    return false;
   }
   const uint64_t desired=cameraAvailable&&mlProvider&&!mlCreationFailed?mlProvider:legacyProvider;
@@ -191,7 +208,7 @@ struct FrameGenerationBridge {
   need(configure(&context,&off.header)==0,"FG disable before provider switch");
   enabledLast=false;drain();
   ffxOverrideVersion version{};version.header.type=FFX_API_DESC_TYPE_OVERRIDE_VERSION;version.versionId=desired;
-  ffxCreateContextDescFrameGenerationVersion abi{};abi.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION,&version.header};abi.version=FFX_FRAMEGENERATION_VERSION;
+  ffxCreateContextDescFrameGenerationVersion abi{};abi.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION,&version.header};abi.version=mlAbi;
   ffxCreateBackendDX12Desc backend{};backend.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12,&abi.header};backend.device=providerDevice;
   auto options=providerOptions;options.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION,&backend.header};
   if(asyncWorkloads)options.flags|=FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
@@ -239,7 +256,7 @@ struct FrameGenerationBridge {
    else if(!std::isfinite(pre.cameraFovAngleVertical)||pre.cameraFovAngleVertical<=0||pre.cameraFovAngleVertical>=3.141593f||!std::isfinite(pre.cameraNear)||!std::isfinite(pre.cameraFar)||!std::isfinite(pre.viewSpaceToMetersFactor)||pre.viewSpaceToMetersFactor<=0)fallbackReason="invalid_camera_projection";
    if(fallbackReason){enabled=false;if(fallbackMessages++<16)printf("FG_FALLBACK frame=%u reason=%s action=disable_fg_keep_upscaling\n",frames,fallbackReason);}
   }
-  if(requireAmd401)need(!fallbackReason&&activeProvider==amd401Id,"AMD ML FG dispatch requirements");
+  if(requireAmdMl)need(!fallbackReason&&activeProvider==amdMlId,"AMD ML FG dispatch requirements");
   if(enabled!=enabledLast)drain();
   ffxConfigureDescFrameGeneration cfg{};cfg.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;cfg.frameGenerationEnabled=enabled;cfg.swapChain=swap;cfg.frameGenerationCallback=generate;cfg.frameGenerationCallbackUserContext=this;
   // WineForge-Internal: fsr4/sdk-owned-ui-composition-v1.
@@ -279,7 +296,7 @@ struct FrameGenerationBridge {
 
  void prepareLegacy(const ffxDispatchDescFrameGenerationPrepareV2& input,bool enabled,FfxApiResource hudless={}){
   std::lock_guard<std::recursive_mutex> lock(hostMutex);
-  need(!requireAmd401,"legacy prepare forbidden for strict AMD ML FG");
+  need(!requireAmdMl,"legacy prepare forbidden for strict AMD ML FG");
   need(context&&swapContext,"FG legacy initialized");
   need(!input.header.pNext,"FG legacy unsupported chain");
   need(!enabled||(input.commandList&&input.depth.resource&&input.motionVectors.resource&&input.renderSize.width&&input.renderSize.height),"FG legacy resources");

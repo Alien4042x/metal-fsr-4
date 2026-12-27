@@ -68,7 +68,7 @@ struct TailTrial {
         UNICODE_STRING name{USHORT(n*2),USHORT(n*2+2),path};
         auto status=query(GetCurrentProcess(),&name,1002,handles,sizeof(handles),nullptr);
         need(!status && handles[0] && handles[1],"tail native library");
-        args.version=2;
+        args.version=tail401::bridgeVersion;
         args.mode=variant;
         args.length=sizeof(args);
         args.size=tail401::transfer;

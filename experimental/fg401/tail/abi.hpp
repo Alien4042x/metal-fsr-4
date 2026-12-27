@@ -5,8 +5,16 @@
 namespace tail401 {
 constexpr unsigned first = 154, last = 188, count = last-first+1;
 constexpr unsigned earlyFirst = 2, earlyLast = 148, earlyCount = earlyLast-earlyFirst+1;
-constexpr uint64_t scratchSize = 232915648, weightsSize = 10657152, constantSize = 1472;
-constexpr uint64_t transfer = 64ull << 20;
+constexpr uint64_t weightsSize = 10657152, constantSize = 1472;
+#ifdef WF_FG402_CUBE
+// Measured ML 4.0.2 raw UAV view for 3440 x 1440. Both sides must agree
+// on the physical allocation before Metal wraps the D3D12 mapping.
+constexpr uint32_t bridgeVersion = 3;
+constexpr uint64_t scratchSize = 58397248, transfer = scratchSize;
+#else
+constexpr uint32_t bridgeVersion = 2;
+constexpr uint64_t scratchSize = 232915648, transfer = 64ull << 20;
+#endif
 constexpr uint64_t backing = (scratchSize + 65535) & ~65535ull;
 enum Mode : uint32_t { Control, Metal, Wide, Direct, Dual, Fused, Both, Front, Matrix, Middle, Tiles, Stem, Shared, Fast, Modes };
 constexpr const char* names[] = {"control","metal","wide","direct","dual","fused","both","front","matrix","middle","tiles","stem","shared","fast"};

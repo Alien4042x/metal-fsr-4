@@ -22,6 +22,14 @@ inline void check(HRESULT hr,const char* s){FrameGenerationBridge::check(hr,s);}
 #endif
 
 namespace wfGame401 {
+inline bool worldCamera(){
+    static const bool enabled=[]{
+        char mode[32]{};
+        return GetEnvironmentVariableA("METAL_FG401_CAMERA",mode,sizeof(mode))==4 &&
+               std::strcmp(mode,"kcd2")==0;
+    }();
+    return enabled;
+}
 inline bool requested(){
     char s[2]{};
     const bool yes=GetEnvironmentVariableA("METAL_FG401_GAME",s,2)==1 && s[0]=='1';
@@ -102,7 +110,40 @@ struct Session {
     std::array<Prepared,4> prepared{};
     std::atomic<bool> failed{false};
     uint64_t submission=0;
+#ifdef WF_FG401_ASYNC
+    struct {
+        bool calibrated=false,recording=false,registered=false;
+        float minNits=0,maxNits=0;
+        unsigned recorded=0,submitted=0;
+        uint64_t id=0;
+        InputPacing::Tick start=0,end=0;
+    } early;
+    void confirmEarly(){
+        if(!early.registered)return;
+        need(early.id==submission&&!worker.failed(),"early generation submission");
+        ++early.submitted;
+        ++bridge->generatedCallbacks;
+        early.registered=false;
+    }
+    // Called only after disabling FG or releasing the SDK swapchain.
+    void cancelEarly(){
+        early.calibrated=false;
+        if(!early.registered)return;
+        need(!trial.split || !trial.split->submitted,"early list already queued");
+        trial.pending.store(nullptr,std::memory_order_release);
+        trial.split.reset();trial.middle.Reset();trial.allocator.Reset();
+        early.registered=false;
+        log("EARLY_CANCEL id=%llu",early.id);
+    }
+#endif
 };
+inline bool earlySelected(){
+    static const bool enabled=[]{
+        char flag[2]{};
+        return GetEnvironmentVariableA("METAL_FG_EARLY_RECORD",flag,2)==1 && flag[0]=='1';
+    }();
+    return enabled;
+}
 inline std::atomic<Session*> live{nullptr};
 constexpr unsigned maxWidth=2293,maxHeight=960;
 inline bool compatible(const DXGI_SWAP_CHAIN_DESC1& d,const ffxDispatchDescUpscale& in,UINT flags){
@@ -159,6 +200,21 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
         }
         if(desc->type!=FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION)return s->dispatch(ctx,desc);
         auto fg=*reinterpret_cast<const ffxDispatchDescFrameGeneration*>(desc);
+#ifdef WF_FG401_ASYNC
+        if(earlySelected()&&!s->early.recording){
+            // Learn the provider's actual SDR parameters on the ordinary
+            // callback path after every reset. Never cache either texture.
+            auto& e=s->early;
+            need(!e.registered,"duplicate generation callback");
+            e.calibrated=fg.numGeneratedFrames==1 && !fg.header.pNext &&
+                fg.backbufferTransferFunction==FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB &&
+                fg.presentColor.state==FFX_API_RESOURCE_STATE_PRESENT &&
+                fg.outputs[0].state==FFX_API_RESOURCE_STATE_UNORDERED_ACCESS &&
+                !fg.generationRect.left && !fg.generationRect.top &&
+                fg.generationRect.width==int(s->bridge->W) && fg.generationRect.height==int(s->bridge->H);
+            e.minNits=fg.minMaxLuminance[0];e.maxNits=fg.minMaxLuminance[1];
+        }
+#endif
         auto& t=s->trial;
 #if defined(WF_FG401_CUBE_TIMING) || defined(WF_FG401_ASYNC)
         s->worker.reap(s->triplet);
@@ -176,6 +232,21 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
         // the matching PrepareV2 cut through to Generate, including resume.
         fg.reset=fg.reset || record.reset;
         s->ui.record(t.device,cmd,fg,record.clean);
+#ifdef WF_FG402_REFERENCE
+        // Test the same SDK inputs through all 191 translated D3D12 PSOs.
+        // No Metal substitution or timing sample is allowed in this build.
+        if(t.variant==tail401::Fast){
+            FgGroupList commands(cmd,f.trace);
+            fg.commandList=static_cast<ID3D12GraphicsCommandList*>(&commands);
+            auto rc=s->dispatch(ctx,&fg.header);
+            need(!rc&&f.trace.count==196&&f.trace.executed==196,"reference graph count");
+            for(unsigned p=0;p<191;++p)need(f.trace.order[p+5].pso==p,"reference graph order");
+            s->triplet.record(t.device,cmd,fg,record.reset,record.clean);
+            s->submission=fg.frameID;
+            t.pending.store(cmd,std::memory_order_release);
+            return rc;
+        }
+#endif
         TailTrial::List proxy(cmd,t,f);
         fg.commandList=static_cast<ID3D12GraphicsCommandList*>(&proxy);
         auto rc=s->dispatch(ctx,&fg.header);
@@ -205,9 +276,24 @@ inline bool submit(ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists){
     if(!target||std::find(lists,lists+n,target)==lists+n)return false;
     try{
         auto& f=t.frames[t.current];
+#ifdef WF_FG402_REFERENCE
+        if(t.variant==tail401::Fast){
+            need(!t.split&&n==1&&f.trace.executed==196,"reference list");
+            DllNativeSplit::queueOriginal(q,n,lists);
+            t.wait(q);
+            s->triplet.complete(s->submission);
+            log("REFERENCE frame=%llu metal=0 dx12=191",s->submission);
+            ++t.sequence;
+            t.pending.store(nullptr,std::memory_order_release);
+            return true;
+        }
+#endif
         need(t.split && DllNativeSplit::current==t.split.get(),"lost FG recording");
 #if defined(WF_FG401_CUBE_TIMING) || defined(WF_FG401_ASYNC)
         if(bench::pipeline()&&s->worker.post(t,q,n,lists,s->submission)){
+#ifdef WF_FG401_ASYNC
+            s->confirmEarly();
+#endif
             t.pending.store(nullptr,std::memory_order_release);
             return true;
         }
@@ -241,6 +327,9 @@ inline bool submit(ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists){
 #endif
         s->triplet.complete(s->submission);
         t.split.reset();t.middle.Reset();t.allocator.Reset();
+#ifdef WF_FG401_ASYNC
+        s->confirmEarly();
+#endif
         const auto completed=++t.sequence;
         if(completed<=5||completed%60==0)
             log("DONE sequence=%u frame=%llu metal=%u dx12=%u shared=%u gpu_ms=%.4f wall_ms=%.4f",
@@ -277,8 +366,8 @@ struct Startup {
     template<class Scope>
     void begin(FrameGenerationBridge& fg,ID3D12Device* device,const DXGI_SWAP_CHAIN_DESC1& d){
         char camera[32]{},wait[2]{};
-        need(GetEnvironmentVariableA("METAL_FG401_CAMERA",camera,32)==11 &&
-             !strcmp(camera,"static-test"),"missing explicit camera test mode");
+        const auto length=GetEnvironmentVariableA("METAL_FG401_CAMERA",camera,sizeof(camera));
+        need(worldCamera() || (length==11&&!strcmp(camera,"static-test")),"missing explicit camera mode");
         waitForTest=GetEnvironmentVariableA("METAL_FG401_WAIT_READY",wait,2)==1 && wait[0]=='1';
         need(!live.load()&&!TailTrial::active&&DllNativeSplit::queueOriginal,"exclusive FG owner");
         // Device method observers outlive the provider, including a failed
@@ -287,7 +376,7 @@ struct Startup {
         state=retained;
         state->bridge=&fg;
         const auto start=Clock::now();
-        log("START output=%ux%u maximum=%ux%u camera=static-test",d.Width,d.Height,maxWidth,maxHeight);
+        log("START output=%ux%u maximum=%ux%u camera=%s",d.Width,d.Height,maxWidth,maxHeight,camera);
         state->ui.init(device,d);
         need(metalFgShaderCache::prepare(device),"AMD shader cache");
         state->trial.init(device,"fast",false,true);
@@ -298,7 +387,7 @@ struct Startup {
         options.displaySize={d.Width,d.Height};
         options.maxRenderSize={maxWidth,maxHeight};
         options.backBufferFormat=ffxApiGetSurfaceFormatDX12(d.Format);
-        options.flags=FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+        options.flags=FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
         auto installed=Clock::now();
         log("WARM_BEGIN synchronous_ms=%.3f test_wait=%u",elapsed(start,installed)*1000,unsigned(waitForTest));
         worker=std::thread([this,device,options,path=std::wstring(module,n),installed](){
@@ -318,7 +407,7 @@ struct Startup {
                 constexpr bool async=false;
 #endif
                 staged.init(device,options,path.c_str(),async,true);
-                need(staged.activeProvider==FrameGenerationBridge::amd401Id&&staged.requireAmd401,"provider mismatch");
+                need(staged.activeProvider==FrameGenerationBridge::amdMlId&&staged.requireAmdMl,"provider mismatch");
                 need(metalFgShaderCache::replaced.load()==78,"incomplete AMD shader cache");
                 log("WARM_READY sdk_ms=%.3f background_ms=%.3f",elapsed(native,Clock::now())*1000,
                     elapsed(installed,Clock::now())*1000);
@@ -343,14 +432,14 @@ struct Startup {
         fg.providerOptions=staged.providerOptions;
         fg.maxRenderW=staged.maxRenderW;fg.maxRenderH=staged.maxRenderH;
         fg.activeProvider=staged.activeProvider;fg.mlProvider=staged.mlProvider;
-        fg.legacyProvider=staged.legacyProvider;fg.requireAmd401=true;
+        fg.legacyProvider=staged.legacyProvider;fg.requireAmdMl=true;
         fg.legacyCameraSupported=false;fg.asyncWorkloads=staged.asyncWorkloads;
         fg.providerDevice=staged.providerDevice;staged.providerDevice=nullptr;
         fg.context=staged.context;staged.context=nullptr;
         state->dispatch=fg.dispatch;
         live.store(state,std::memory_order_release);
         fg.dispatch=dispatch;
-        log("CONTEXT version=4.0.1 id=%llx shaders=%u mode=fast skipped=%u",
+        log("CONTEXT version=%s id=%llx shaders=%u mode=fast skipped=%u",fg.mlName,
             fg.activeProvider,metalFgShaderCache::replaced.load(),skipped);
         return true;
     }
@@ -366,9 +455,14 @@ inline void prepare(FrameGenerationBridge& fg,ffxDispatchDescFrameGenerationPrep
             pre.viewSpaceToMetersFactor=1;
             if(!fg.frames)log("SCALE input=0 effective=1");
         }
-        // Diagnostic with a stationary transform. The upscale descriptor
-        // supplies depth, motion, projection and jitter but no world transform.
-        pre.cameraRight[0]=pre.cameraUp[1]=pre.cameraForward[2]=1;
+        // The game path has already copied the checked view for this frame.
+        // Keep a stationary transform only for explicit synthetic controls.
+        if(!worldCamera())pre.cameraRight[0]=pre.cameraUp[1]=pre.cameraForward[2]=1;
+        else if(fg.frames<5||fg.frames%120==0)
+            log("CAMERA_PAYLOAD id=%u pos=%.9g,%.9g,%.9g right=%.9g,%.9g,%.9g up=%.9g,%.9g,%.9g forward=%.9g,%.9g,%.9g",
+                fg.frames,pre.cameraPosition[0],pre.cameraPosition[1],pre.cameraPosition[2],
+                pre.cameraRight[0],pre.cameraRight[1],pre.cameraRight[2],pre.cameraUp[0],pre.cameraUp[1],pre.cameraUp[2],
+                pre.cameraForward[0],pre.cameraForward[1],pre.cameraForward[2]);
     }
     FgCapture176::ProviderScope scope;
     auto reference=clean;
@@ -383,6 +477,6 @@ inline void prepare(FrameGenerationBridge& fg,ffxDispatchDescFrameGenerationPrep
             r.clean=static_cast<ID3D12Resource*>(clean.resource);
     }
     if(enabled&&(fg.frames<5||fg.frames%120==0))
-        log("PREPARE id=%u camera=static-test hudless=1 shaders=%u",fg.frames-1,metalFgShaderCache::replaced.load());
+        log("PREPARE id=%u camera=%s hudless=1 shaders=%u",fg.frames-1,worldCamera()?"kcd2":"static-test",metalFgShaderCache::replaced.load());
 }
 }

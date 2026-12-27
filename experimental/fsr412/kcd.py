@@ -90,13 +90,12 @@ def save_proof(run,ui):
     print(f'Verified Lite list, active version, native identity and {frames} frames')
 
 
-def session(run,action,ui=False):
+def session(run,action):
     manifest=run/'check.json'
     if action!='check':
-        stored=json.loads(manifest.read_text())['environment'].get('METAL_FG401_UI_CORRECTION')=='1'
-        need(not ui or stored,'use --ui-correction when staging the session')
-        ui=stored
-    dll=UI_DLL if ui else DLL
+        previous=json.loads(manifest.read_text())['environment']
+        need(previous.get('METAL_FG401_CAMERA')=='kcd2','stage a fresh world-camera session')
+    dll=CHECK/'world-camera/dxgi.dll'
     cfg=inputs()
     need(app.STEAM.is_file() and app.KCD.is_file(),'Steam or KCD2 missing')
     app.probe.checked(app.KCD.with_name(app.probe.FG),app.probe.SPECS['provider_sha256'])
@@ -119,7 +118,9 @@ def session(run,action,ui=False):
             patch.object(app.probe,'tail_hashes',hashes):
         if action=='check':
             app.stage(run,cfg)
-        env=app.wrapped(run,cfg,settings(app.environment(run,cfg),ui),app.GAME)
+        game_env=settings(app.environment(run,cfg),True)
+        game_env.update(METAL_FG401_LATENCY='3',METAL_FG401_CAMERA='kcd2')
+        env=app.wrapped(run,cfg,game_env,app.GAME)
         record=app.manifest(run,cfg,env)
     record.update(graph=app.sha(BASE/'matrix/graph.json'),rcas=app.sha(BASE/'cube/rcas.metal'),
                   archive=app.sha(cache))
@@ -129,15 +130,17 @@ def session(run,action,ui=False):
          env['MTL_HUD_LOG_ENABLED']=='1' and env['METAL_FG401_ASYNC']=='1' and
          env['METAL_FSR4_ASSET_ROOT']==str(BASE) and 'METAL_FSR4_NEURAL_HEIGHT' not in env and
          'D3DM_ENABLE_METALFX' not in env,'wrong routing')
-    if ui:
-        need(env.get('METAL_FG401_UI_CORRECTION')=='1' and env.get('METAL_FG401_LATENCY')=='0',
-             'UI correction settings lost')
+    need(env.get('METAL_FG401_UI_CORRECTION')=='1' and env.get('METAL_FG401_LATENCY')=='3',
+         'expected UI correction and shorter pacing')
+    proof_file=CHECK/'world-camera/verified.json'
+    need(TARGET==CHECK/'response-transfer' and env['METAL_FG401_CAMERA']=='kcd2'
+         and b'CAMERA_PAYLOAD id=' in dll.read_bytes(),'missing world camera or transfer pair')
     if action=='check':
         need(record['tail']=={**expected,'game.dylib':app.sha(PIN)},'unexpected staged shader')
         manifest.write_text(json.dumps(record,indent=2)+'\n')
         print('Staged KCD2, Lite + async AMD FG + Apple HUD. No processes started.')
         return
-    proof=json.loads((TARGET/('verified-ui.json' if ui else 'verified.json')).read_text())
+    proof=json.loads(proof_file.read_text())
     need(record==json.loads(manifest.read_text()) and set(proof)==
          {'loader','native','dxgi','tail','provider','driver','graph','rcas'} and
          all(record[k]==v for k,v in proof.items()),'staged configuration or verified binaries changed')
@@ -150,12 +153,18 @@ if __name__=='__main__':
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('action',choices=['dry','probe','check','steam','game'])
     cli.add_argument('name',nargs='?')
-    cli.add_argument('--ui-correction',action='store_true',help='KCD2 pre-UI contrast correction with normal AMD pacing')
+    cli.add_argument('--ui-correction',action='store_true',help='enable UI correction for the static Cube control (always on in KCD2)')
+    cli.add_argument('--city',action='store_true',help='explicitly select the live camera profile (default for KCD2)')
     args=cli.parse_args()
+    if args.city:
+        need(args.action in ('check','steam','game') and args.name,'stage a named city test')
+    if args.action!='probe':
+        TARGET=CHECK/'response-transfer'
     if args.action=='dry':
-        probe(True,ui=args.ui_correction)
+        import camera_fixture
+        camera_fixture.run('dryworld',CHECK/'world-camera/dxgi.dll',TARGET,True)
         with tempfile.TemporaryDirectory(dir=app.BASE,prefix='kcd412-test-') as tmp:
-            session(Path(tmp),'check',args.ui_correction)
+            session(Path(tmp),'check')
     elif args.action=='probe':
         probe(False,args.name or ('lite412ui' if args.ui_correction else 'lite412loader'),args.ui_correction)
     else:
@@ -163,9 +172,9 @@ if __name__=='__main__':
         if args.action=='check':
             run.mkdir()
             try:
-                session(run,'check',args.ui_correction)
+                session(run,'check')
             except BaseException:
                 shutil.rmtree(run)
                 raise
         else:
-            session(run,args.action,args.ui_correction)
+            session(run,args.action)

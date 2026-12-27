@@ -55,6 +55,15 @@ struct CubeContext {
     unsigned frames=0;
     uint64_t owned=0;
     float previous=1.f;
+    bool persistent=false;
+    Buffer pinned[5]{};
+    Buffer mappedBuffer(unsigned index,uint64_t address,uint64_t size) {
+        if (!persistent) return alias(address,size,index==4);
+        auto& b=pinned[index];
+        if (!b) b=alias(address,size,index==4);
+        need(uintptr_t(b.contents)==address && b.length==size,"Lite mapping changed");
+        return b;
+    }
 
     explicit CubeContext(FullMetalArgs *a) {
         need(a->maxWidth==W && a->maxHeight==H,"Cube 4.1.2 requires 3440x1440");
@@ -70,6 +79,10 @@ struct CubeContext {
         if (!cached || cached->depth.device!=device || ![cached->root isEqual:folder])
             cached=std::make_shared<CubeLibrary>(folder);
         lib=cached;
+        if (a->params.reserved==wfMapRequest) {
+            persistent=true;
+            a->params.reserved=wfMapAccepted;
+        }
         a->liveBytes=0;
     }
 
@@ -109,6 +122,10 @@ struct CubeContext {
     }
 
     void execute(FullMetalArgs *a) {
+#ifdef WF_FSR412_TRANSFER_STAMPS
+        auto now=[](){return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);};
+        const auto entered=now();
+#endif
         const auto& p=a->params;
         unsigned rw=p.renderWidth,rh=p.renderHeight;
         need(p.width==W && p.height==H && rw && rh && rw<=W && rh<=H &&
@@ -125,11 +142,11 @@ struct CubeContext {
             need(p.pitch[i]%256==0 && p.pitch[i]>=w*bpp[i] && uint64_t(p.pitch[i])*h<=a->inputBytes[i] &&
                  a->input[i]!=a->output,"Lite input span");
             for(unsigned j=0;j<i;j++) need(a->input[i]!=a->input[j],"aliased input");
-            buffers[i]=alias(a->input[i],a->inputBytes[i],false);
+            buffers[i]=mappedBuffer(i,a->input[i],a->inputBytes[i]);
         }
         need(p.outputPitch%256==0 && p.outputPitch>=W*8 && uint64_t(p.outputPitch)*H<=a->outputBytes,
              "Lite output span");
-        Buffer result=alias(a->output,a->outputBytes,true);
+        Buffer result=mappedBuffer(4,a->output,a->outputBytes);
         Texture dest=view(result,rgba,W,H,p.outputPitch,true);
         if (!graph || graph->c.renderW!=rw || graph->c.renderH!=rh) {
             need(p.reset,"profile change without reset");
@@ -139,6 +156,9 @@ struct CubeContext {
         auto& c=g.c;
         g.color=view(buffers[0],rgba,rw,rh,p.pitch[0],false);
         g.mv=view(buffers[2],MTLPixelFormatRG16Float,rw,rh,p.pitch[2],false);
+#ifdef WF_FSR412_TRANSFER_STAMPS
+        const auto ready=now();
+#endif
         const float expValue=float(*static_cast<const _Float16*>(buffers[3].contents));
         need(std::isfinite(expValue) && expValue>=0,"exposure input");
         float exposure[]={expValue,0};
@@ -185,6 +205,9 @@ struct CubeContext {
         auto done=dispatch_semaphore_create(0);
         [cb addCompletedHandler:^(id<MTLCommandBuffer>){dispatch_semaphore_signal(done);}];
         a->pending=1;
+#ifdef WF_FSR412_TRANSFER_STAMPS
+        const auto submit=now();
+#endif
         [cb commit];
         if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))!=0) _Exit(51);
         a->pending=0;
@@ -192,6 +215,11 @@ struct CubeContext {
         need(cb.status==MTLCommandBufferStatusCompleted && cb.GPUEndTime>cb.GPUStartTime &&
              cb.GPUStartTime>0,"Lite GPU completion or timestamps");
         a->gpuMs=(cb.GPUEndTime-cb.GPUStartTime)*1000;
+#ifdef WF_FSR412_TRANSFER_STAMPS
+        printf("TRANSFER_METAL seq=%u alias_ns=%llu encode_ns=%llu submit_ns=%llu complete_ns=%llu start_ns=%llu end_ns=%llu\n",
+               frames+1,ready-entered,submit-ready,submit,now(),
+               (unsigned long long)(cb.GPUStartTime*1e9),(unsigned long long)(cb.GPUEndTime*1e9));
+#endif
         a->liveBytes=owned;
         a->validated=1;
 #ifdef WF_FSR412_KCD

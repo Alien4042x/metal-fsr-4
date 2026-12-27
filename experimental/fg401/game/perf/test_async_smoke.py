@@ -40,6 +40,20 @@ class AsyncSmokeTest(unittest.TestCase):
             with self.subTest(game=bad), self.assertRaises(ValueError):
                 driver.samples(TRACE, bad)
 
+    def test_interleaved_pinned_marker(self):
+        prefix = 'SCENE_AUX_TIMING frame=0 work_ms=446.742600 previous_aux_ms='
+        suffix = '0.954100 memory_ms=0.134300 ui_ms=0.356600\n'
+        marker, scheduling = GAME.splitlines(keepends=True)
+        game = prefix + marker + suffix + scheduling
+        self.assertEqual(driver.samples(TRACE, game), [1])
+        timing = prefix + suffix
+        for i in range(len('SCENE_AUX_TIMING '), len(timing) - 1):
+            self.assertEqual(driver.samples(TRACE, timing[:i] + marker + timing[i:] + scheduling), [1])
+        for bad in (game.replace('2304', '0'), game.replace('memory_ms=', ''),
+                    game + marker, game + prefix + marker, prefix + marker + scheduling):
+            with self.assertRaises(ValueError):
+                driver.samples(TRACE, bad)
+
     def full_fixture(self, diagnostics=False):
         fixture(self.root)
         check = self.root / 'check.json'
@@ -54,6 +68,21 @@ class AsyncSmokeTest(unittest.TestCase):
             data += ('test CAMERA installed=1\ntest CAMERA frame=1\n'
                      'test TRIPLET status=saved previous=1 generated=2 current=2 format=28\n')
         trace.write_text('test ASYNC enabled=1\n' + data)
+
+    def test_pinned_marker_inside_input_gate(self):
+        marker='CUBE_PINNED zero_weights=2304'
+        raw='INPUT_GATE 1'+marker+'\n 0 446511\n'
+        self.assertEqual(driver.separate_pinned(raw),marker+'\nINPUT_GATE 1 0 446511\n')
+        for bad in (raw.replace('446511','?'),raw.replace(' 0 ',' ')):
+            self.assertEqual(driver.separate_pinned(bad),bad)
+
+    def test_pinned_marker_before_timing_newline(self):
+        marker='CUBE_PINNED zero_weights=2304'
+        row='SCENE_AUX_TIMING frame=0 work_ms=331.500600 previous_aux_ms=0.078100 memory_ms=0.270900 ui_ms=0.347400'
+        raw=row+marker+'\n\r\nnext\n'
+        self.assertEqual(driver.separate_pinned(raw),marker+'\n'+row+'\r\nnext\n')
+        bad=raw.replace('0.347400','?')
+        self.assertEqual(driver.separate_pinned(bad),bad)
 
     def test_full_profiles_and_replay(self):
         self.full_fixture()

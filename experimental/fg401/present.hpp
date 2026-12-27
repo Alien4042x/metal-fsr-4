@@ -1,5 +1,7 @@
 #pragma once
+#define WF_FG401_REFERENCE
 #include "../../src/runtime/fsr_frame_generation_bridge.hpp"
+#undef WF_FG401_REFERENCE
 #include "fg_shader_cache.hpp"
 #include "capture176.hpp"
 #include "tail/live.hpp"
@@ -267,7 +269,7 @@ struct SceneFrameGeneration final: FrameGenerationBridge {
   printf("FG401_TOTAL inputs=%u callbacks=%u real=%u generated=%u errors=%u shaders=%u captured=%u\n",
          n,dispatchReports.load(),realCallbacks.load(),generatedPresents.load(),callbackFailures.load(),
          metalFgShaderCache::replaced.load(),captured.load());
-  need(activeProvider==amd401Id&&metalFgShaderCache::replaced==78,"FG401 provider or shader mismatch");
+  need(activeProvider==amdMlId&&metalFgShaderCache::replaced==78,"FG401 provider or shader mismatch");
   need(dispatchReports==n&&generatedCallbacks==n&&realCallbacks==n&&generatedPresents==n&&!callbackFailures,
        "FG401 callback or output mismatch");
   if(ticks){
