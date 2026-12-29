@@ -60,10 +60,13 @@ Frame generation is enabled separately.
 
 ## Build from source
 
-The repository pins AMD FSR SDK 2.4.0. See the [build guide](docs/build.md)
-to assemble the release package's `lib/` directory.
+The source build uses the pinned AMD FSR SDK 2.4.0 and compiles the Windows
+adapter with LLVM-MinGW.
+[Build guide](docs/build.md) · [LLVM-MinGW releases](https://github.com/mstorsjo/llvm-mingw/releases)
 
 ## License
 
 The original project code is licensed under [GPL-3.0-only](LICENSE).
-See [third-party notices](licenses/THIRD-PARTY-NOTICES.txt) for upstream components.
+The release includes notices for AMD, Apple MLX, SPIRV-Cross, and the
+LLVM and MinGW-w64 runtime code linked into the Windows adapter.
+[Third-party notices](licenses/THIRD-PARTY-NOTICES.txt)

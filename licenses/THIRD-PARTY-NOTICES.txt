@@ -65,3 +65,25 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
+========================================================================
+MinGW-w64 runtime and LLVM runtime
+
+The Windows FidelityFX adapter statically links portions of the MinGW-w64
+and LLVM runtimes. The accompanying notices are MinGW-w64-runtime.txt and
+LLVM.txt.
+
+MinGW-w64 source
+https://github.com/mingw-w64/mingw-w64
+
+LLVM source revision for the build toolchain
+https://github.com/llvm/llvm-project/tree/85ac560262434c9ccfc0c183ec22d4138ed647fb
+
+========================================================================
+SPIRV-Cross shader helpers
+
+Generated Metal shaders include support helpers from SPIRV-Cross.
+The accompanying license is SPIRV-Cross.txt.
+
+Pinned SPIRV-Cross source
+https://github.com/KhronosGroup/SPIRV-Cross/tree/41c2648c7d1d45b9c97922af2f6ad75e26802c29
