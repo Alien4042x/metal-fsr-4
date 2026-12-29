@@ -12,8 +12,11 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'fg401/game/perf'))
 from temporal_check import Frame, Params, MODES, W, H, plane, digest
 
 
-def check(modes,library=BASE/'cube/native.dylib'):
-    os.environ['METAL_FSR4_ASSET_ROOT']=str(BASE)
+def check(modes,library=BASE/'cube/native.dylib',*,assets=BASE):
+    if assets is None:
+        os.environ.pop('METAL_FSR4_ASSET_ROOT',None)
+    else:
+        os.environ['METAL_FSR4_ASSET_ROOT']=str(assets)
     os.environ.pop('METAL_FSR4_NEURAL_HEIGHT',None)
     need(c.sizeof(Frame)==496 and Frame.inputs.offset==136,'unexpected ABI')
     lib=c.CDLL(str(library))

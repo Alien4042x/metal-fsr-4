@@ -5,27 +5,28 @@ import unittest
 import zlib
 
 from compare import compare, verify
-from lite import BASE, digest, initializer, inspect_spv, modules, specialize
+from lite import BASE, initializer, inspect_spv, specialize
+from sdk240 import shader
 
 
 class ParserTests(unittest.TestCase):
     def test_shader(self):
         blob=struct.pack('<16I',0x07230203,0x10600,0,2,0,(5<<16)|15,5,1,ord('k'),0,
                          (6<<16)|16,1,17,64,2,1)
-        key=digest(blob)[:16]
         data=zlib.compress(blob,9)
-        self.assertEqual(modules(data,{key})[key],blob)
+        sdk_record=struct.pack('<4sI',b'FXZF',len(blob))+data
+        self.assertEqual(shader(b'\0\0'+sdk_record,2),blob)
+        for invalid in (sdk_record[:-1],b'BAD!'+sdk_record[4:],
+                        struct.pack('<4sI',b'FXZF',len(blob)-4)+data):
+            with self.assertRaises(ValueError): shader(invalid,0)
         self.assertEqual(inspect_spv(blob)['local'],[64,2,1])
         for bad in (blob[:-1],blob[:-4],blob+b'\0'*4,b''):
             with self.assertRaises(ValueError): inspect_spv(bad)
-        with self.assertRaises(ValueError): modules(data[:-1],{key})
-        with self.assertRaises(ValueError): modules(data,{'unrelated'})
 
     def test_weights(self):
-        a={'initializer':{'offset':1,'size':3,'sha256':digest(b'xyz')}}
-        self.assertEqual(initializer(a,False,b'axyz',b'xyzb'),b'xyz')
+        self.assertEqual(initializer(b'axyz',b'xyzb',1,3),b'xyz')
         for other in (b'',b'xy0',b'xyzxyz'):
-            with self.assertRaises(ValueError): initializer(a,False,b'axyz',other)
+            with self.assertRaises(ValueError): initializer(b'axyz',other,1,3)
 
     def test_specialization_fails_closed(self):
         meta={'sdot_instructions':1}

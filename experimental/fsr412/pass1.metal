@@ -5,7 +5,10 @@ using namespace metal;
 using H = simdgroup_half8x8;
 using F = simdgroup_float8x8;
 
-constant half2 filters[52 * 32] = {
+#if WINOGRAD
+@WINOGRAD@
+#endif
+constant half2 filters[@DENSE16@ * 32] = {
 @WEIGHTS@
 };
 
@@ -44,6 +47,10 @@ kernel void fsr4_model_v07_fp8_no_scale_pass1(device char2* ScratchBuffer [[buff
     const uint origin = y * 30752 + x * 16 + col;
     constant int2* bias = InitializerBuffer + col / 2;
 
+#if WINOGRAD
+    WinogradQuad quad = winograd16<15376, true, false>(ScratchBuffer + origin / 2, filters, x, y, lane);
+    thread auto& center = quad.center;
+#else
     // Fused signed dot products. Even 144 * 128 * 128 plus the largest
     // supplied bias is below 2^24. All products and partial sums are exact.
     // A matrix row represents a 2 x 2 quad, with p selecting a child pixel.
@@ -83,23 +90,29 @@ kernel void fsr4_model_v07_fp8_no_scale_pass1(device char2* ScratchBuffer [[buff
         }
     }
 
+#endif
     // The pinned integer shifts use round-to-nearest-even, including negatives.
     H result[4][2];
     #pragma unroll
     for (uint p = 0; p < 4; ++p) {
+#if WINOGRAD
+        H q0 = pairH(requantize((quad.spatial[p][0] + float2(bias[3456 / 8])) * @SPATIAL@f));
+        H q1 = pairH(requantize((quad.spatial[p][1] + float2(bias[3456 / 8 + 4])) * @SPATIAL@f));
+#else
         H q0 = pairH(requantize(readF(sums[p][0]) * @SPATIAL@f));
         H q1 = pairH(requantize(readF(sums[p][1]) * @SPATIAL@f));
+#endif
         F r0 = biasF(bias[4736 / 8]), r1 = biasF(bias[4736 / 8 + 4]);
         #pragma unroll
         for (uint k = 0; k < 4; ++k) {
             F e = biasF(bias[4096 / 8 + k * 4]);
-            H a = pairH(filters[(36 + k) * 32 + lane]);
-            H b = pairH(filters[(40 + k) * 32 + lane]);
+            H a = pairH(filters[(@DENSE0@ + k) * 32 + lane]);
+            H b = pairH(filters[(@DENSE4@ + k) * 32 + lane]);
             simdgroup_multiply_accumulate(e, q0, a, e);
             simdgroup_multiply_accumulate(e, q1, b, e);
             H activation = pairH(requantize(max(readF(e), 0.0f) * @EXPAND@f));
-            H c = pairH(filters[(44 + k * 2) * 32 + lane]);
-            H d = pairH(filters[(45 + k * 2) * 32 + lane]);
+            H c = pairH(filters[(@DENSE8@ + k * 2) * 32 + lane]);
+            H d = pairH(filters[(@DENSE9@ + k * 2) * 32 + lane]);
             simdgroup_multiply_accumulate(r0, activation, c, r0);
             simdgroup_multiply_accumulate(r1, activation, d, r1);
         }

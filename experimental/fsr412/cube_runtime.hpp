@@ -5,6 +5,10 @@
 #include "../../src/runtime/fsr4_model_presets.hpp"
 
 namespace fsr412 {
+#ifdef WF_FSR412_INLINE_DEPTH
+static constexpr unsigned cubeDepthFormat=41; // DXGI_FORMAT_R32_FLOAT
+#else
+static constexpr unsigned cubeDepthFormat=44; // DXGI_FORMAT_R24G8_TYPELESS
 static const char* depthSource=R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -14,6 +18,7 @@ kernel void unpackD24(device const uint* plane [[buffer(0)]], constant uint& str
         z.write(float4(float(plane[p.y*stride+p.x]&0xffffffu)/16777215.f),p);
 }
 )MSL";
+#endif
 
 struct CubeLibrary {
     NSString *root;
@@ -42,7 +47,9 @@ struct CubeLibrary {
               [manifest[@"stages"] isEqual:@[@"pass1",@"pass2",@"pass3",@"post"]] &&
               [manifest[@"networks"][@"lite"][@"id"] isEqual:@"FSR4L-i8"],@"incomplete matrix graph");
         pipes=compile(device,[root stringByAppendingPathComponent:@"matrix"],manifest[@"modules"]);
+#ifndef WF_FSR412_INLINE_DEPTH
         depth=pipeline([NSString stringWithUTF8String:depthSource],@"unpackD24");
+#endif
         NSData *msl=readFile(root,@"cube/rcas.metal",@CUBE_RCAS_SHA);
         rcas=pipeline([[NSString alloc] initWithData:msl encoding:NSUTF8StringEncoding],@"fsr_rcas_pass");
     }
@@ -67,16 +74,21 @@ struct CubeContext {
 
     explicit CubeContext(FullMetalArgs *a) {
         need(a->maxWidth==W && a->maxHeight==H,"Cube 4.1.2 requires 3440x1440");
+        need(!getenv("METAL_FSR4_NEURAL_HEIGHT"),"full-size Cube assets required");
+#ifdef WF_FSR412_EMBEDDED_ASSETS
+        NSString *folder=@"";
+#else
         const char *path=getenv("METAL_FSR4_ASSET_ROOT");
-        need(path && *path=='/' && !getenv("METAL_FSR4_NEURAL_HEIGHT"),"full-size Cube assets required");
+        need(path && *path=='/',"full-size Cube assets required");
+        NSString *folder=[NSString stringWithUTF8String:path];
+#endif
         device=MTLCreateSystemDefaultDevice();
         need(device!=nil,"Metal device");
         queue=[device newCommandQueue];
         need(queue!=nil,"Cube queue");
-        NSString *folder=[NSString stringWithUTF8String:path];
         // Contexts are recreated for every profile. Never reuse their history.
         static std::shared_ptr<CubeLibrary> cached;
-        if (!cached || cached->depth.device!=device || ![cached->root isEqual:folder])
+        if (!cached || cached->rcas.device!=device || ![cached->root isEqual:folder])
             cached=std::make_shared<CubeLibrary>(folder);
         lib=cached;
         if (a->params.reserved==wfMapRequest) {
@@ -105,7 +117,7 @@ struct CubeContext {
         return t;
     }
 
-    void start(const Fsr4FrameParams& p) {
+    void start(const Fsr4FrameParams& p, [[maybe_unused]] bool packedInput) {
         unsigned rw=p.renderWidth, rh=p.renderHeight;
         auto model=fsr4ModelForSize(W,H,rw,rh);
         need(model!=Fsr4ModelPreset::Unsupported && model!=Fsr4ModelPreset::NativeAA,"unexpected Cube profile");
@@ -117,7 +129,9 @@ struct CubeContext {
         g.recurrent=image(MTLPixelFormatRGBA8Unorm,W,H);
         g.autoexp=image(MTLPixelFormatR32Float,2,1);
         g.exposure=image(MTLPixelFormatRG32Float,1,1,true);
-        g.depth=image(MTLPixelFormatR32Float,rw,rh);
+#ifndef WF_FSR412_INLINE_DEPTH
+        if (!packedInput) g.depth=image(MTLPixelFormatR32Float,rw,rh);
+#endif
         need(owned<400ull*1024*1024,"Lite resource budget");
     }
 
@@ -130,12 +144,16 @@ struct CubeContext {
         unsigned rw=p.renderWidth,rh=p.renderHeight;
         need(p.width==W && p.height==H && rw && rh && rw<=W && rh<=H &&
              a->frame==frames && (frames || p.reset==1) && p.reset<=1,"Lite frame contract");
-        need(p.format[0]==10 && p.format[1]==44 && p.format[2]==34 && p.format[3]==54,
-             "Cube expects RGBA16F D24S8 RG16F R16F");
+        bool packedInput=false;
+#ifdef WF_FSR412_PACKED_INPUT
+        packedInput=p.format[0]==26 && p.format[1]==19 && p.format[2]==34 && p.format[3]==2;
+#endif
+        need(packedInput || (p.format[0]==10 && p.format[1]==cubeDepthFormat && p.format[2]==34 && p.format[3]==54),
+             "unexpected Cube color, depth, motion or exposure format");
         need(p.inverted==1 && !p.jittered && p.reserved==1 && p.padding>=.25f && p.padding<=1.f &&
              std::isfinite(p.exposure) && p.exposure>0 && std::isfinite(p.jx) && std::isfinite(p.jy) &&
              std::isfinite(p.mvx) && std::isfinite(p.mvy),"Lite constants");
-        const unsigned bpp[]={8,4,4,2};
+        const unsigned bpp[]={packedInput?4u:8u,4,4,packedInput?16u:2u};
         Buffer buffers[4];
         for(unsigned i=0;i<4;i++) {
             unsigned w=i==3?1:rw,h=i==3?1:rh;
@@ -150,16 +168,23 @@ struct CubeContext {
         Texture dest=view(result,rgba,W,H,p.outputPitch,true);
         if (!graph || graph->c.renderW!=rw || graph->c.renderH!=rh) {
             need(p.reset,"profile change without reset");
-            start(p);
+            start(p,packedInput);
         }
         auto& g=*graph;
         auto& c=g.c;
-        g.color=view(buffers[0],rgba,rw,rh,p.pitch[0],false);
+        g.color=view(buffers[0],packedInput?MTLPixelFormatRG11B10Float:rgba,rw,rh,p.pitch[0],false);
         g.mv=view(buffers[2],MTLPixelFormatRG16Float,rw,rh,p.pitch[2],false);
+#ifdef WF_FSR412_INLINE_DEPTH
+        g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
+#else
+        // D3D12 copies only the four-byte depth plane from D32S8.
+        if (packedInput) g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
+#endif
 #ifdef WF_FSR412_TRANSFER_STAMPS
         const auto ready=now();
 #endif
-        const float expValue=float(*static_cast<const _Float16*>(buffers[3].contents));
+        const float expValue=packedInput ? *static_cast<const float*>(buffers[3].contents)
+            : float(*static_cast<const _Float16*>(buffers[3].contents));
         need(std::isfinite(expValue) && expValue>=0,"exposure input");
         float exposure[]={expValue,0};
         [g.exposure replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:exposure bytesPerRow:8];
@@ -181,21 +206,26 @@ struct CubeContext {
             }
             [blit endEncoding];
         }
-        auto enc=[cb computeCommandEncoder];
-        need(enc!=nil,"depth encoder");
-        unsigned stride=p.pitch[1]/4;
-        [enc setComputePipelineState:lib->depth];
-        [enc setBuffer:buffers[1] offset:0 atIndex:0]; [enc setBytes:&stride length:4 atIndex:1];
-        [enc setTexture:g.depth atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake((rw+7)/8,(rh+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
-        [enc endEncoding];
+#ifndef WF_FSR412_INLINE_DEPTH
+        if (!packedInput) {
+            auto depthEncoder=[cb computeCommandEncoder];
+            need(depthEncoder!=nil,"depth encoder");
+            unsigned stride=p.pitch[1]/4;
+            [depthEncoder setComputePipelineState:lib->depth];
+            [depthEncoder setBuffer:buffers[1] offset:0 atIndex:0];
+            [depthEncoder setBytes:&stride length:4 atIndex:1];
+            [depthEncoder setTexture:g.depth atIndex:0];
+            [depthEncoder dispatchThreadgroups:MTLSizeMake((rw+7)/8,(rh+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+            [depthEncoder endEncoding];
+        }
+#endif
         g.encode(cb,true);
         // The RCAS variant accepts the network's log-space output and converts
         // to linear HDR. The modified fourth component is opaque for the HUD.
         struct RCAS {float sharp; uint32_t unused[3]; float preExposure; uint32_t pad[3];};
         static_assert(sizeof(RCAS)==32);
         RCAS params={p.padding,{},p.exposure,{}};
-        enc=[cb computeCommandEncoder];
+        auto enc=[cb computeCommandEncoder];
         need(enc!=nil,"RCAS encoder");
         [enc setComputePipelineState:lib->rcas];
         [enc setBytes:&params length:sizeof(params) atIndex:0];
@@ -212,6 +242,11 @@ struct CubeContext {
         if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))!=0) _Exit(51);
         a->pending=0;
         g.color=nil; g.mv=nil;
+#ifdef WF_FSR412_INLINE_DEPTH
+        g.depth=nil;
+#else
+        if (packedInput) g.depth=nil;
+#endif
         need(cb.status==MTLCommandBufferStatusCompleted && cb.GPUEndTime>cb.GPUStartTime &&
              cb.GPUStartTime>0,"Lite GPU completion or timestamps");
         a->gpuMs=(cb.GPUEndTime-cb.GPUStartTime)*1000;
@@ -222,6 +257,10 @@ struct CubeContext {
 #endif
         a->liveBytes=owned;
         a->validated=1;
+#ifdef WF_FSR412_INLINE_DEPTH
+        if (!frames || p.reset || (frames+1)%60==0)
+            fprintf(stderr,"FSR412_INLINE_DEPTH consumed frame=%u format=%u\n",frames+1,p.format[1]);
+#endif
 #ifdef WF_FSR412_KCD
         // Steam can discard Windows stdout. This is emitted by the native
         // command buffer owner only after successful Metal completion.

@@ -23,9 +23,35 @@ static NSString *sha(NSData *data) {
     return s;
 }
 
+#ifdef WF_FSR412_EMBEDDED_ASSETS
+extern "C" const unsigned char assetStart[] __asm("section$start$__DATA_CONST$__fsr_assets");
+extern "C" const unsigned char assetEnd[] __asm("section$end$__DATA_CONST$__fsr_assets");
+
+static NSDictionary<NSString *, NSData *> *embeddedAssets() {
+    static NSDictionary<NSString *, NSData *> *const files = []() {
+        const auto start = reinterpret_cast<uintptr_t>(assetStart);
+        const auto end = reinterpret_cast<uintptr_t>(assetEnd);
+        check(end > start, @"Empty embedded FSR assets");
+        NSData *bytes = [NSData dataWithBytesNoCopy:const_cast<unsigned char *>(assetStart)
+                                            length:end-start freeWhenDone:NO];
+        id contents = [NSPropertyListSerialization propertyListWithData:bytes
+                              options:NSPropertyListImmutable format:nil error:nil];
+        check([contents isKindOfClass:[NSDictionary class]], @"Invalid embedded FSR assets");
+        return (NSDictionary<NSString *, NSData *> *)contents;
+    }();
+    return files;
+}
+#endif
+
 static NSData *readFile(NSString *dir, NSString *file, NSString *hash = nil) {
-    NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:file]];
-    check(d.length && (!hash || [sha(d) isEqualToString:hash]), [@"Bad or missing file " stringByAppendingString:file]);
+    NSString *path = [dir stringByAppendingPathComponent:file];
+#ifdef WF_FSR412_EMBEDDED_ASSETS
+    NSData *d = embeddedAssets()[path];
+#else
+    NSData *d = [NSData dataWithContentsOfFile:path];
+#endif
+    check([d isKindOfClass:[NSData class]] && d.length && (!hash || [sha(d) isEqualToString:hash]),
+          [@"Bad or missing asset " stringByAppendingString:file]);
     return d;
 }
 
@@ -130,7 +156,12 @@ struct Encoder {
             check(t && t.pixelFormat == fmt && t.width == w && t.height == h &&
                   t.textureType == MTLTextureType2D, @"Invalid FSR4L texture");
         };
-        checkTexture(color,rgba,c.renderW,c.renderH);
+        MTLPixelFormat colorFormat=rgba;
+#ifdef WF_FSR412_PACKED_INPUT
+        if (color && color.pixelFormat==MTLPixelFormatRG11B10Float)
+            colorFormat=MTLPixelFormatRG11B10Float;
+#endif
+        checkTexture(color,colorFormat,c.renderW,c.renderH);
         checkTexture(mv,MTLPixelFormatRG16Float,c.renderW,c.renderH);
         checkTexture(depth,MTLPixelFormatR32Float,c.renderW,c.renderH);
         checkTexture(history,rgba,W,H);

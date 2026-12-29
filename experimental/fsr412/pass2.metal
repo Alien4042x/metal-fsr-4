@@ -6,6 +6,9 @@ using namespace metal;
 struct TensorSizes { uint4 tensorSizes[9]; };
 
 // WEIGHTS
+#if WINOGRAD
+@WINOGRAD@
+#endif
 
 inline simdgroup_half8x8 halfFragment(half2 v) {
     simdgroup_half8x8 m;
@@ -33,11 +36,24 @@ inline simdgroup_half8x8 quantize(simdgroup_float8x8 m, float lower) {
 }
 
 kernel void fsr4_model_v07_fp8_no_scale_pass2(device char2* ScratchBuffer [[buffer(0)]], device const int2* InitializerBuffer [[buffer(1)]], constant TensorSizes& CsTensorSizes [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+#if WINOGRAD
+    // Two 16x2 strips. All 360 input rows belong to complete pairs.
+#else
     // Two 32-lane SIMD groups process 32 pixels each in a single row.
+#endif
     // Fragment layout as in ../mlx-fragment-store/block.metal (Apple Inc.
     // 2024, MIT, see ../mlx-fragment-store/LICENSE-MLX.txt).
     const uint row = ((lane >> 2) & 4) + ((lane >> 1) & 3);
     const uint pair = ((lane >> 2) & 2) + (lane & 1);
+#if WINOGRAD
+    const uint x = group.x * 32 + simd * 16 + row * 2;
+    const uint y = group.y * 2;
+    const uint2 size = CsTensorSizes.tensorSizes[4].xy;
+    constexpr uint stride = 15392 / 2, plane = 8342464 / 2;
+    const uint pixel = (y + 1) * stride + (x + 1) * 8 + pair;
+    device const char2* input = ScratchBuffer + 66547328 / 2 + pixel;
+    WinogradQuad quad = winograd16<7696, false, false>(input - stride - 8, spatialW, x, y, lane);
+#else
     const uint x0 = group.x * 64 + simd * 32;
     const uint2 size = CsTensorSizes.tensorSizes[4].xy;
     if (x0 >= size.x || group.y >= size.y) return;
@@ -71,14 +87,21 @@ kernel void fsr4_model_v07_fp8_no_scale_pass2(device char2* ScratchBuffer [[buff
         }
     }
 
+#endif
     simdgroup_half8x8 mixed[4][4];
     simdgroup_float8x8 proj[4][4];
     #pragma clang loop unroll(full)
     for (uint p = 0; p < 4; ++p) {
         #pragma clang loop unroll(full)
         for (uint k = 0; k < 2; ++k) {
+#if WINOGRAD
+            const float2 bias = float2(InitializerBuffer[9344 / 8 + k * 4 + pair]);
+            mixed[p][k] = halfFragment(half2(clamp(rint((quad.spatial[p][k] + bias) / 256.f), -128.f, 127.f)));
+            mixed[p][2 + k] = halfFragment(half2(input[plane + (p / 2) * stride + (p % 2) * 8 + k * 4]));
+#else
             mixed[p][k] = quantize(spatial[p][k], -128.f);
             mixed[p][2 + k] = halfFragment(half2(input[plane + p * 8 + k * 4]));
+#endif
         }
         #pragma clang loop unroll(full)
         for (uint n = 0; n < 4; ++n)
@@ -113,10 +136,18 @@ kernel void fsr4_model_v07_fp8_no_scale_pass2(device char2* ScratchBuffer [[buff
     // Keep all lanes participating through the last matrix operation.
     #pragma clang loop unroll(full)
     for (uint p = 0; p < 4; ++p) {
+#if WINOGRAD
+        if (x + (p % 2) >= size.x) continue;
+#else
         if (x + p >= size.x) continue;
+#endif
         #pragma clang loop unroll(full)
         for (uint n = 0; n < 4; ++n) {
+#if WINOGRAD
+            const uint offset = (n / 2) * plane + (p / 2) * stride + (p % 2) * 8 + (n % 2) * 4;
+#else
             const uint offset = (n / 2) * plane + p * 8 + (n % 2) * 4;
+#endif
             const float scale = n < 2 ? (1.f/64.f) : (1.f/128.f);
             float2 result = float2(input[offset]) * .5f + sums(proj[p][n]) * scale;
             ScratchBuffer[pixel + offset] = char2(clamp(rint(result), -128.f, 127.f));

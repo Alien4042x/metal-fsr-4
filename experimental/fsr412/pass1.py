@@ -3,6 +3,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 import struct
+from winograd import specialize, transform_weights
 
 
 PINS = {
@@ -28,9 +29,10 @@ def _weights(source):
     return memoryview(data).cast('b')
 
 
-def _pack(data):
+def _pack(data, spatial_taps=9):
     """Pretranspose to K x N. Place the two elements of each lane next to each other."""
-    for base, taps, inputs, outputs in ((0, 9, 16, 16), (2304, 1, 16, 32), (2816, 1, 32, 16)):
+    dense = spatial_taps * 256
+    for base, taps, inputs, outputs in ((0, spatial_taps, 16, 16), (dense, 1, 16, 32), (dense+512, 1, 32, 16)):
         for tap in range(taps):
             for k in range(0, inputs, 8):
                 for n in range(0, outputs, 8):
@@ -43,15 +45,22 @@ def _pack(data):
                     yield ','.join(tile)
 
 
-def transform(source: str, key: str) -> str:
+def transform(source: str, key: str, *, winograd=False) -> str:
     if key not in PINS or sha256(source.encode()).hexdigest() != PINS[key]:
         raise ValueError('pass1: unknown direct shader ' + key)
     shifts = re.findall(r'>> int4\((\d+)\);', source)
     scales, = re.findall(r'float _\d+ = _\d+ \? ([.\d]+) : [.\d]+;', source)
     if len(shifts) != 9 or len(set(shifts[1:])) != 1:
         raise ValueError('pass1: unknown requantization')
-    packed = ',\n'.join(_pack(_weights(source)))
-    template = Path(__file__).with_suffix('.metal').read_text()
+    weights = _weights(source)
+    taps = 16 if winograd else 9
+    if winograd:
+        spatial, _ = transform_weights(weights[:2304])
+        weights = spatial + list(weights[2304:])
+    packed = ',\n'.join(_pack(weights, taps))
+    template = specialize(Path(__file__).with_suffix('.metal').read_text(), winograd)
+    for offset in (0, 4, 8, 9, 16):
+        template = template.replace(f'@DENSE{offset}@', str(4*taps + offset))
     return (template.replace('@WEIGHTS@', packed)
             .replace('@SPATIAL@', str(2.0 ** -int(shifts[0])))
             .replace('@EXPAND@', str(2.0 ** -int(shifts[1])))

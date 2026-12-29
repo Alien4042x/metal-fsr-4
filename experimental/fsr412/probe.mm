@@ -196,10 +196,35 @@ struct Test : Encoder {
 
 #include "parity.hpp"
 
+// Alternate AB and BA to limit clock drift. Each graph gets its own history
+// and the same inputs. GPU timestamps cover the ten passes of one frame.
+static NSDictionary *timePair(Test& a, Test& b) {
+    movingScene(a,3);
+    b.color=a.color; b.mv=a.mv; b.depth=a.depth; b.exposure=a.exposure; b.c=a.c;
+    a.run(true); b.run(true);
+    checkTexture(a.output,b.output,8,@"initial",0);
+    NSMutableArray *baseline=[NSMutableArray array], *candidate=[NSMutableArray array];
+    constexpr unsigned warmup=12, count=120;
+    for(unsigned i=0;i<warmup+count;i++) @autoreleasepool {
+        double x,y;
+        if(i%2==0) { x=a.run(false); y=b.run(false); }
+        else { y=b.run(false); x=a.run(false); }
+        if(i>=warmup) { [baseline addObject:@(x)]; [candidate addObject:@(y)]; }
+    }
+    checkTexture(a.output,b.output,8,@"final",warmup+count);
+    checkTexture(a.history,b.history,8,@"history",warmup+count);
+    checkTexture(a.recurrent,b.recurrent,4,@"recurrent",warmup+count);
+    return @{@"input":@[@(a.c.renderW),@(a.c.renderH)], @"warmup":@(warmup),
+             @"baseline_gpu_ms":baseline, @"candidate_gpu_ms":candidate,
+             @"final_rgba16f_sha256":a.imageHash(a.read())};
+}
+
 static int probe(int argc, char **argv) {
     @autoreleasepool {
         const bool parity=argc==4 && !strcmp(argv[2],"--parity");
-        check(argc==2 || argc==3 || parity, @"usage: probe graph [1..300 | --parity matrix_graph]");
+        const bool timing=argc==4 && !strcmp(argv[2],"--paired");
+        check(argc==2 || argc==3 || parity || timing,
+              @"usage: probe graph [1..300 | --parity matrix_graph | --paired winograd_graph]");
         NSString *dir = [NSString stringWithUTF8String:argv[1]];
         NSData *manifest = readFile(dir,@"graph.json");
         NSDictionary *graph = [NSJSONSerialization JSONObjectWithData:manifest options:0 error:nil];
@@ -214,13 +239,17 @@ static int probe(int argc, char **argv) {
         NSDictionary *target=nil;
         NSString *candidate=nil;
         Pipelines optimized=nil;
-        if (parity) {
+        if (parity || timing) {
             candidate=[NSString stringWithUTF8String:argv[3]];
             second=readFile(candidate,@"graph.json");
             target=[NSJSONSerialization JSONObjectWithData:second options:0 error:nil];
-            check([graph[@"lowering"] isEqual:@"guarded"] && [target[@"lowering"] isEqual:@"matrix"] &&
+            check([graph[@"lowering"] isEqual:(timing ? @"matrix" : @"guarded")] &&
+                  [target[@"lowering"] isEqual:@"matrix"] &&
                   [target[@"base_sha256"] isEqual:graph[@"base_sha256"]] &&
                   [target[@"stages"] isEqual:@[@"pass1",@"pass2",@"pass3",@"post"]],@"Expected matched graphs");
+            if (timing) check(!graph[@"winograd"] && [graph[@"stages"] isEqual:target[@"stages"]] &&
+                              [target[@"winograd"] isEqual:@[@"pass1",@"pass2",@"post"]] &&
+                              ![sha(manifest) isEqual:sha(second)],@"Expected matrix and Winograd graphs");
             optimized=compile(gpu,candidate,target[@"modules"]);
         } else {
             char *end=nullptr;
@@ -234,10 +263,10 @@ static int probe(int argc, char **argv) {
         for(auto mode:modes) @autoreleasepool {
             Test test(gpu,dir,graph,pipes,mode.w,mode.h);
             NSString *key=mode.name;
-            if (parity) {
+            if (parity || timing) {
                 Test other(gpu,candidate,target,optimized,mode.w,mode.h);
-                results[key]=verifyMotion(test,other);
-                fprintf(stderr,"%s 12 frames matched\n",key.UTF8String);
+                results[key]=timing ? timePair(test,other) : verifyMotion(test,other);
+                fprintf(stderr,"%s %s\n",key.UTF8String,timing ? "120 pairs timed" : "12 frames matched");
             } else {
                 results[key]=test.verify((unsigned)n);
                 fprintf(stderr,"%s median %.3f ms\n",key.UTF8String,[results[key][@"median_gpu_ms"] doubleValue]);
@@ -252,7 +281,7 @@ static int probe(int argc, char **argv) {
         NSDictionary *report=@{@"device":gpu.name,@"model":graph[@"networks"][@"lite"][@"id"],
             @"display":@[@(W),@(H)],@"metalFX_loaded":@NO,@"variants":results,
             @"graph_sha256":sha(manifest),@"pipelines":@(pipes.count),@"lowering":graph[@"lowering"]};
-        if (parity) {
+        if (parity || timing) {
             NSMutableDictionary *paired=[report mutableCopy];
             paired[@"candidate_sha256"]=sha(second);
             report=paired;

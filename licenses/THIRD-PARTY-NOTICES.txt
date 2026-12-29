@@ -34,9 +34,12 @@ THE SOFTWARE.
 
 
 ========================================================================
-Apple MLX fragment-coordinate experiment
+Apple MLX fragment-coordinate helper
 Locations:
   experimental/mlx-fragment-store/
+  experimental/fsr412/pass1.metal
+  experimental/fsr412/pass2.metal
+  experimental/fsr412/pass3.py (generated Metal shader code)
 
 MIT License
 

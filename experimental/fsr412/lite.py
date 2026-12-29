@@ -6,16 +6,16 @@ import json
 import re
 import struct
 import subprocess
-import zlib
+
+from sdk240 import NETWORKS, shader
 
 SDK='7539ae8b6568ad29ed78a753404351daf3b5cca7'
-MAPPING='bef010431d775de1d07e1145d387798ecf84c47b'
 CROSS='41c2648c7d1d45b9c97922af2f6ad75e26802c29'
 SHA={'vk':'4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7',
-     'dx12':'aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace',
-     'mapping':'0c7b678814148208a9e638bc6ac255618eff475ebaa6d812f2ff8ab01ca4f12f'}
+     'dx12':'aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace'}
 BASE=Path(__file__).resolve().parents[2]/'.local/fsr412'
 DISPLAY=(3440,1440)
+ASSET_SOURCE='sdk240-pe-layout'
 
 
 def need(condition,message):
@@ -27,30 +27,21 @@ def digest(blob):
 
 
 def load(folder):
-    files={'vk':'amd_fidelityfx_upscaler_vk.dll','dx12':'amd_fidelityfx_upscaler_dx12.dll',
-           'mapping':'model.json'}
+    files={'vk':'amd_fidelityfx_upscaler_vk.dll','dx12':'amd_fidelityfx_upscaler_dx12.dll'}
     data={name:(folder/path).read_bytes() for name,path in files.items()}
     for key,b in data.items(): need(digest(b)==SHA[key],'wrong input '+key)
-    m=json.loads(data['mapping'])
-    need(m['dll_sha256']==SHA['vk'],'wrong model mapping')
-    return data['vk'],data['dx12'],m
+    return data['vk'],data['dx12']
 
 
-def modules(binary,keys):
-    found={}
-    for hit in re.finditer(rb'\x78\xda',binary):
-        stream=zlib.decompressobj()
-        try:
-            data=stream.decompress(memoryview(binary)[hit.start():hit.start()+2**21],2**22)
-        except zlib.error:
-            continue
-        if not stream.eof or not data.startswith(b'\x03\x02\x23\x07'):continue
-        key=digest(data)[:16]
-        if key in keys:
-            need(found.get(key,data)==data,'ambiguous shader identifier')
-            found[key]=data
-    need(set(found)==set(keys),'missing shaders '+str(sorted(set(keys)-found.keys())))
-    return found
+def known_graph(graph):
+    if graph.get('sdk')!=SDK or graph.get('cross')!=CROSS:
+        return False
+    if graph.get('asset_source')==ASSET_SOURCE:
+        return graph.get('sha256')==SHA
+    # Keep old timing and parity reports verifiable against their original manifest.
+    legacy_sha=dict(SHA,mapping='0c7b678814148208a9e638bc6ac255618eff475ebaa6d812f2ff8ab01ca4f12f')
+    return (graph.get('asset_source') is None and graph.get('sha256')==legacy_sha
+            and graph.get('mapping')=='bef010431d775de1d07e1145d387798ecf84c47b')
 
 
 def inspect_spv(blob):
@@ -75,23 +66,10 @@ def inspect_spv(blob):
     return dict(entry=entries[0],local=list(local[0]),sdot_instructions=dots,sha256=digest(blob))
 
 
-def graph(m,name,ultra):
-    # fsr4up-vk's traced tables. Cube uses reversed Z, render-resolution MV,
-    # linear HDR, supplied exposure and no debug output. 3440x1440 output.
-    b=next(b for b in m['int8'][name]['buckets'] if b['max']==[3840,2160])
-    v=b['ultra' if ultra else 'standard']
-    keys=[v['prepass'][4],*v['model'],v['postpass'][0]]
-    need(len(keys)==len(v['groups']) and all(re.fullmatch('[a-f0-9]{16}',s) for s in keys),
-         'incomplete schedule')
-    return keys,b['scratch'],v['groups']
-
-
-def initializer(net,ultra,vk,dx):
-    info=net['initializer_ultra' if ultra else 'initializer']
-    start,size=info['offset'],info['size']
+def initializer(vk,dx,start,size):
     need(start>=0 and size>0 and start+size<=len(vk),'invalid initializer')
     b=vk[start:start+size]
-    need(digest(b)==info['sha256'] and dx.count(b)==vk.count(b)>0,'initializer mismatch')
+    need(dx.count(b)==vk.count(b)>0,'initializer mismatch')
     return b
 
 
@@ -153,24 +131,28 @@ def specialize(source,meta):
 
 
 def build(folder,out,cross,optimized=False):
-    vk,dx,m=load(folder)
-    info=dict(sdk=SDK,mapping=MAPPING,cross=CROSS,sha256=SHA,networks={},
+    vk,dx=load(folder)
+    info=dict(sdk=SDK,asset_source=ASSET_SOURCE,cross=CROSS,sha256=SHA,networks={},
               lowering='short' if optimized else 'direct')
-    keys=set()
+    found={}
     initial={}
-    for name in ('i8','lite'):
-        net=m['int8'][name]
-        need(all(net['amd_name'].encode()+b'\0' in b for b in (vk,dx)),'unknown provider')
-        rec=info['networks'][name]=dict(id=net['amd_name'],shifts=net['tensor_shift'])
-        for ultra in (False,True):
-            preset='ultra' if ultra else 'standard'
-            order,scratch,groups=graph(m,name,ultra)
-            data=initializer(net,ultra,vk,dx)
+    for name,net in NETWORKS.items():
+        need(all(net['id'].encode()+b'\0' in b for b in (vk,dx)),'unknown provider')
+        rec=info['networks'][name]=dict(id=net['id'],shifts=net['shifts'])
+        for preset in ('standard','ultra'):
+            weight_offset,offsets=net[preset]
+            need(len(offsets)==len(net['groups']),'incomplete schedule')
+            order=[]
+            for offset in offsets:
+                blob=shader(vk,offset)
+                key=digest(blob)[:16]
+                previous=found.setdefault(key,blob)
+                need(previous==blob,'ambiguous shader identifier')
+                order.append(key)
+            data=initializer(vk,dx,weight_offset,net['initializer_bytes'])
             rec[preset]=dict(initializer_bytes=len(data),initializer_sha256=digest(data),
-                             scratch=scratch,order=order,groups=groups)
-            keys.update(order)
+                             scratch=net['scratch'],order=order,groups=net['groups'])
             if name=='lite':initial[preset]=data
-    found=modules(vk,keys)
     info['modules']={k:inspect_spv(b) for k,b in sorted(found.items())}
     out.mkdir()
     for preset,data in initial.items():(out/(preset+'.bin')).write_bytes(data)

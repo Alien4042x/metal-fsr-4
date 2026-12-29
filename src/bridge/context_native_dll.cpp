@@ -81,6 +81,19 @@ struct Fsr4D3D12Context::Impl {
         if(requested[1]!=DXGI_FORMAT_R32_FLOAT&&requested[1]!=DXGI_FORMAT_R24G8_TYPELESS&&requested[1]!=DXGI_FORMAT_R32G8X24_TYPELESS)return reject("depth copy format");
         if(requested[2]!=DXGI_FORMAT_R16G16_FLOAT&&requested[2]!=DXGI_FORMAT_R32G32_FLOAT)return reject("motion copy format");
         if(requested[3]!=DXGI_FORMAT_R16_FLOAT&&requested[3]!=DXGI_FORMAT_R32_FLOAT&&requested[3]!=DXGI_FORMAT_R32G32B32A32_FLOAT)return reject("exposure copy format");
+#ifdef WF_FSR412_PACKED_INPUT
+        const bool packedInput=requested[0]==DXGI_FORMAT_R11G11B10_FLOAT &&
+            requested[1]==DXGI_FORMAT_R32G8X24_TYPELESS && requested[2]==DXGI_FORMAT_R16G16_FLOAT &&
+            requested[3]==DXGI_FORMAT_R32G32B32A32_FLOAT;
+        const bool standardInput=requested[0]==DXGI_FORMAT_R16G16B16A16_FLOAT &&
+            requested[1]==DXGI_FORMAT_R24G8_TYPELESS && requested[2]==DXGI_FORMAT_R16G16_FLOAT &&
+            requested[3]==DXGI_FORMAT_R16_FLOAT;
+        if ((!packedInput && !standardInput) || size.width!=3440 || size.height!=1440 ||
+            !(desc.flags&FFX_UPSCALE_ENABLE_DEPTH_INVERTED) ||
+            (desc.flags&FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) || !request.enableSharpening ||
+            fsr4ModelForSize(size.width,size.height,request.renderSize.width,request.renderSize.height)==Fsr4ModelPreset::NativeAA)
+            return reject("unsupported FSR 4.1.2 Lite inputs; original provider required");
+#endif
         // Depth/stencil copies require whole subresources with matching extents.
         if(requested[1]==DXGI_FORMAT_R24G8_TYPELESS||requested[1]==DXGI_FORMAT_R32G8X24_TYPELESS){const auto d=resources[1]->GetDesc();
             if(d.Width!=desc.maxRenderSize.width||d.Height!=desc.maxRenderSize.height)return reject("depth copy capacity mismatch");}

@@ -4,6 +4,7 @@ import struct
 from pathlib import Path
 
 from lite import need, digest
+from winograd import specialize, transform_weights
 
 SOURCES={
     '428fcc358760a46a':'922351ffd81de0161666e8a0d72b676b6cb0d94db3a9a99cf572e5921110de62',
@@ -48,7 +49,7 @@ def constants(name,values,bias=False):
     return f'constant {typ} {name}[]={{'+values+'};\n'
 
 
-def transform(source,key):
+def transform(source,key,*,winograd=False):
     need(digest(source.encode())==SOURCES[key],'post: unverified MSL')
     lines=source.splitlines()
     def line(i):return lines[i-1]
@@ -61,14 +62,15 @@ def transform(source,key):
     project,pb=dense(lines[280:290:3],32)
     hb=numbers(368)+numbers(313)
     need(len(conv)==2304 and len(head)==512 and len(hb)==8,'post: unexpected shape')
-    table=constants('convW',sum((pack(conv[t:t+256],16,16) for t in range(0,2304,256)),[]))
+    if winograd:conv,_=transform_weights(conv)
+    table=constants('convW',sum((pack(conv[t:t+256],16,16) for t in range(0,len(conv),256)),[]))
     for name,w,b,k,n in [('expand',expand,eb,16,32),('project',project,pb,32,16),
                           ('head',head,hb*4,16,32)]:
         table+=constants(name+'W',pack(w,k,n))
         table+=constants(name+'B',b,True)
     table+=constants('convB',bias,True)
     ultra=key.startswith('d8')
-    shader=Path(__file__).with_name('post.metal').read_text()
+    shader=specialize(Path(__file__).with_name('post.metal').read_text(),winograd)
     header=block(1,80)+'#include <metal_simdgroup_matrix>\n'+table
     header+=f'constant float convScale=1.f/{128 if ultra else 256}.f;\n'
     header+=f'constant float projectScale=1.f/{128 if ultra else 64}.f;\n'

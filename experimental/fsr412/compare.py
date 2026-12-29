@@ -6,7 +6,7 @@ import statistics
 import sys
 from pathlib import Path
 
-from lite import DISPLAY, SHA, SDK, CROSS, MAPPING, digest, need
+from lite import DISPLAY, digest, known_graph, need
 
 MODES={'performance':[1720,720], 'balanced':[2024,847],
        'quality':[2293,960], 'ultraperf':[1146,480]}
@@ -16,8 +16,7 @@ HASHES=['reset','steady','motion','zero_mv']
 def verify(report,manifest,samples):
     need(report['graph_sha256']==digest(manifest),'manifest mismatch')
     graph=json.loads(manifest)
-    need((graph['sdk'],graph['mapping'],graph['cross'],graph['sha256'])==(SDK,MAPPING,CROSS,SHA),
-         'unknown asset version')
+    need(known_graph(graph),'unknown asset version')
     need(graph['lowering']==report['lowering'] and report['model']==graph['networks']['lite']['id']=='FSR4L-i8',
          'unexpected upscaler')
     need(report['device'] and report['metalFX_loaded'] is False and report['pipelines']==14,

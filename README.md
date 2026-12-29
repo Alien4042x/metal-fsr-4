@@ -1,67 +1,67 @@
 # Metal FSR 4
 
-Metal FSR 4 brings AMD’s neural upscaling and frame generation to Direct3D 12
-games running through Wine and D3DMetal on Apple silicon. The project translates
-AMD shader workloads for Apple GPUs and connects them to a game’s render loop.
+[![Download 1.0.0](https://img.shields.io/badge/download-1.0.0-238636?logo=github&logoColor=white)](https://github.com/Alien4042x/metal-fsr-4/releases)
+![macOS on Apple silicon](https://img.shields.io/badge/macOS-Apple%20silicon-222222?logo=apple)
+[![C++ and Metal](https://img.shields.io/badge/code-C%2B%2B%20%2F%20Metal-00599C)](#build-from-source)
+[![GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
 
-**Does it use MetalFX?** No. Metal is the graphics and compute API we use to run
-the shaders. AMD supplies the FSR model and frame generation algorithms. This
-project supplies the shader translation, Metal kernels, D3D12 resource transfers
-and DXGI integration. The [standalone upscaler test](experimental/fsr412/probe.mm)
-fails if it detects the MetalFX framework.
+Metal FSR 4 runs AMD’s neural upscaling and frame generation for Direct3D 12
+games through Wine and D3DMetal on Apple silicon. AMD supplies the models and
+algorithms. This project translates the shaders, runs them in Metal compute
+kernels and connects them to a game’s render loop.
 
 ## How a frame gets to the screen
 
-1. **Upscale the scene.** The game supplies color, depth and motion vectors.
-   The [importer](experimental/fsr412/lite.py) reads AMD’s `FSR4L-i8` model
-   and translates its shader modules. Our [Metal matrix kernels](experimental/fsr412/matrix.py)
-   handle four passes of the network.
-2. **Keep the HUD separate.** The [DXGI bridge](src/dxgi/game_adapter.hpp)
-   captures the scene before the game draws its interface. A
-   [camera observer](experimental/fg401/game/camera_probe.hpp) reads the current
-   view in Kingdom Come: Deliverance II (KCD2).
-3. **Generate and present.** AMD Frame Generation uses the scene and motion
-   data to produce an intermediate frame. The bridge provides the HUD reference
-   and schedules presentation of the generated and original frames.
+1. **Build the upscaler.** The [importer](experimental/fsr412/lite.py) extracts
+   the `FSR4L-i8` weights and translates selected shaders from the pinned AMD
+   SDK 2.4.0 DLLs. Its [SDK table](experimental/fsr412/sdk240.py) lives in this
+   repository.
+2. **Upscale in Wine.** A Windows FidelityFX DLL receives the game’s color,
+   depth and motion vectors. The D3D12 bridge passes them to an ARM64 macOS
+   library through Wine’s Unixlib interface. The library runs the upscaler in
+   Metal and returns the output to the game. With `--embed-assets`, the macOS
+   library carries its own shaders, weights and graph, so the upscaler ships
+   as one `lib/` directory.
+3. **Generate and present.** In the tested frame generation setup, the
+   [DXGI bridge](src/dxgi/game_adapter.hpp) captures the scene before the HUD
+   and reads the game’s current camera. AMD Frame Generation produces an
+   intermediate frame and the bridge schedules both outputs.
 
-## Tested configuration
+## Quick start
 
-| Component | Version or configuration |
-| --- | --- |
-| [AMD FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0) | 2.4.0 |
-| Upscaling | FSR 4.1.2 Lite, INT8 |
-| Frame generation | AMD ML Frame Generation 4.0.2 |
-| Swapchain | AMD 3.1.7 with software frame pacing |
-| Test hardware | Apple M4 Pro, Wine and D3DMetal |
-| Test scenes | [Cube](experimental/cube/) and KCD2 through Windows Steam |
+Copy the supplied `lib/` directory to
+`~/Library/Application Support/Hedera/Runtimes/MetalFSR4/lib`.
+In a Hedera build with the **Upscaler** setting, choose **AMD FSR 4** for
+the game or its bottle, save the profile, then launch the game normally.
+Hedera sets the DLL override and library path for supported direct EXE
+launches with D3DMetal. Enable FSR in the game's graphics settings.
 
-In a 24-second walk through town at 3440 × 1440 on Performance, KCD2 rendered
-**25.7 original FPS**. Each of the 618 originals had a generated frame.
-Apple’s Metal HUD reported **51.5 FPS**. Input still felt delayed in busy
-scenes. Generated frames improve visual motion without adding another game
-update or mouse sample.
+The release package contains the FSR 4.1.2 Lite upscaler for supported FSR
+profiles at 3440 × 1440. AMD FG 4.0.2 was tested separately on M4 Pro and
+requires its own DXGI integration.
 
-This is an experimental integration. The camera and HUD capture paths have
-been tested in KCD2. Other games may need different capture points. Current
-work focuses on input response, consistent frame spacing and image quality
-during fast camera turns.
+## Upgrading a game's FSR 3.1
 
-## Working with the source
+With the FidelityFX adapter loaded, `Enabled_Metal_FSR4=1` enables the FSR 4
+provider. `METAL_FSR4_UPGRADE31=1` also lets it handle compatible requests
+that explicitly target FSR 3.1. Use both flags when upgrading a game's
+existing FSR 3.1 option. The game can keep its original menu label.
 
-```sh
-git clone --recurse-submodules https://github.com/Alien4042x/metal-fsr-4.git
-cd metal-fsr-4
-```
+Unsupported inputs fall back to the original AMD provider. A game without a
+compatible Direct3D 12 FidelityFX upscaling call needs a separate integration.
+Frame generation is enabled separately.
 
-The repository pins the AMD SDK as a Git submodule. Building the tested
-configuration also requires local model inputs, translated shaders, a matching
-native library and a compatible Wine runtime. There is no ready-to-install
-game package in this repository.
+## Known issues
 
-- [Build inputs and test procedures](docs/engineering.md#testing-412-lite-in-kcd2)
-- [SDK 2.4.0 game test and results](docs/engineering.md#sdk-240-in-kcd2)
-- [Known issues](docs/engineering.md#known-issues) and [roadmap](docs/engineering.md#roadmap)
-- [Source layout](docs/engineering.md#code-layout) and [engineering notes](docs/engineering.md)
+- Camera movement can feel slightly delayed when turning with the mouse,
+  especially in busy scenes.
+- In recent gameplay checks, some scenes ran about 5 FPS slower than with
+  FSR 3.1 upscaling or FG 3.1.6. Results vary by game and settings.
+
+## Build from source
+
+The repository pins AMD FSR SDK 2.4.0. See the [build guide](docs/build.md)
+to assemble the release package's `lib/` directory.
 
 ## License
 
