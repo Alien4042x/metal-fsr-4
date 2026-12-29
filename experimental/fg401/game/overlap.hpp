@@ -69,6 +69,16 @@ class Worker {
 #ifdef WF_FG401_QUEUE_STAMPS
     QueueStamps stamps;
 #endif
+#ifdef WF_FG402_HEAD_TRACE
+    // Sample one in twelve submissions. The existing tail fence retires
+    // all six GPU markers. No new CPU wait or queue dependency is added.
+    bool measureHead=false;
+    LONGLONG issueTick=0;
+    static LONGLONG qpc(){
+        LARGE_INTEGER t{};
+        return QueryPerformanceCounter(&t)?t.QuadPart:0;
+    }
+#endif
     using Fence=Microsoft::WRL::ComPtr<ID3D12Fence>;
     Fence cpu,mid;
     // The D3D12 gate also gets signalled on failure to unblock the queue.
@@ -110,7 +120,13 @@ class Worker {
         auto& s=*t.split;
         auto& f=t.frames[t.current];
         const auto started=Clock::now();
+#ifdef WF_FG402_HEAD_TRACE
+        const auto waitStart=measureHead?qpc():0;
+#endif
         wait(s.fence,1,"head event");
+#ifdef WF_FG402_HEAD_TRACE
+        const auto waitEnd=measureHead?qpc():0;
+#endif
         f.headMs=elapsed(started,Clock::now())*1000;
         t.native(true);
         const auto middle=Clock::now();
@@ -118,7 +134,13 @@ class Worker {
         // This releases only CPU input pacing. The remaining Metal work,
         // the D3D12 tail and the SDK output fence stay ordered as before.
         if(firstStage)completedMetal->publish(epoch);
+#ifdef WF_FG402_QUEUE_WAKE
+        // Cube trial only. A long first fence can make the CPU wait for
+        // graphics that are still running ahead of the first Metal group.
+        if(f.headMs>=1.8 || MetalProgress::adaptive(epoch))
+#else
         if(MetalProgress::adaptive(epoch))
+#endif
             completedMetal->sample(epoch,std::chrono::duration_cast<std::chrono::microseconds>(
                 middle-entered).count(),f.stage[0].gpu);
         wait(mid.Get(),epoch,"middle event");
@@ -127,17 +149,39 @@ class Worker {
         InterlockedIncrement(&s.nativeCalls);
         f.boundary=Clock::now();
         check(cpu->Signal(epoch*2),"late Metal complete");
+#ifdef WF_FG402_TAIL_PAIR
+        const bool atTail=InputPacing::tailTrial(epoch);
+        if(!atTail)completedMetal->publish(epoch);
+#else
         if(!firstStage)completedMetal->publish(epoch);
+#endif
 #ifdef WF_FG401_CUBE_TIMING
         const auto signaled=Clock::now();
 #endif
         wait(s.fence,2,"tail event");
+#ifdef WF_FG402_TAIL_PAIR
+        if(atTail)completedMetal->publish(epoch);
+        if(epoch%16==8)log("TAIL_SIGNAL epoch=%llu fence=%u",epoch,unsigned(atTail));
+#endif
         s.completion();
         const auto end=Clock::now();
         need(s.completed&&s.fence->GetCompletedValue()==2&&f.dispatched==182&&
              f.stage[0].gpu>0&&f.stage[1].gpu>0,"worker completion");
         f.wall=elapsed(entered,end)*1000;
-#ifdef WF_FG401_QUEUE_STAMPS
+#ifdef WF_FG402_HEAD_TRACE
+        if(measureHead){
+            stamps.report(t.sequence+1);
+            LARGE_INTEGER hz{};
+            QueryPerformanceFrequency(&hz);
+            UINT64 gpu=0,cpuTick=0;
+            const auto prior=qpc();
+            const auto status=s.queue->GetClockCalibration(&gpu,&cpuTick);
+            const auto post=qpc();
+            log("HEAD_TIME seq=%u issue=%lld begin=%lld end=%lld hz=%lld hr=%08lx gpu=%llu cpu=%llu lo=%lld hi=%lld wait_ms=%.6f",
+                t.sequence+1,issueTick,waitStart,waitEnd,hz.QuadPart,static_cast<unsigned long>(status),
+                gpu,cpuTick,prior,post,f.headMs);
+        }
+#elif defined(WF_FG401_QUEUE_STAMPS)
         stamps.report(t.sequence+1);
 #endif
 #ifdef WF_FG401_CUBE_TIMING
@@ -213,7 +257,11 @@ public:
         }
         owner=&t;frame=id;entered=Clock::now();
         auto execute=DllNativeSplit::queueOriginal;
-#ifdef WF_FG401_QUEUE_STAMPS
+#ifdef WF_FG402_HEAD_TRACE
+        measureHead=(t.sequence+1)%12==0 && stamps.init(t.device,q);
+        issueTick=measureHead?qpc():0;
+        auto mark=[&](unsigned i){if(measureHead)stamps.mark(q,execute,i);};
+#elif defined(WF_FG401_QUEUE_STAMPS)
         stamps.init(t.device,q);
         auto mark=[&](unsigned i){stamps.mark(q,execute,i);};
 #else

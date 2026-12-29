@@ -18,6 +18,9 @@
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
 #include "present_counters.hpp"
 #endif
+#ifdef WF_FG402_METALFX_LIVE
+#include "../../experimental/fg402/metalfx_d3d12.hpp"
+#endif
 namespace wfGameFg {
 thread_local bool insideSdk=false;
 struct SdkScope {bool previous=insideSdk;SdkScope(){insideSdk=true;}~SdkScope(){insideSdk=previous;}};
@@ -49,6 +52,82 @@ public:
  UINT contextFlags=0;
  bool prepared=false,pendingPrepare=false,broken=false;
  unsigned missingHudlessReports=0;
+#ifdef WF_FG402_METALFX_LIVE
+ std::unique_ptr<wfMetalFxLive::D3D12> metalFx;
+ std::atomic<bool> metalFxProduced{false};
+ std::atomic<unsigned> metalFxCallbacks{0};
+ bool metalFxGame=false,metalFxUnsupported=false;
+ static bool metalFxRequested(bool& game){
+  wchar_t path[MAX_PATH]{},image[MAX_PATH]{};
+  const DWORD n=GetEnvironmentVariableW(L"WF_METALFX_LIVE_LIB",path,MAX_PATH);
+  if(!n)return false;
+  const auto exe=GetModuleFileNameW(nullptr,image,MAX_PATH);
+  const auto name=wcsrchr(image,L'\\');
+  FrameGenerationBridge::need(n<MAX_PATH&&exe&&exe<MAX_PATH&&name,"MetalFX session identity");
+  game=!_wcsicmp(name+1,L"KingdomCome.exe");
+  FrameGenerationBridge::need(game||!_wcsicmp(name+1,L"profile-cube.exe"),"unsupported MetalFX test executable");
+  return true;
+ }
+ static ffxReturnCode_t generateMetalFx(ffxDispatchDescFrameGeneration* params,void* user){
+  auto& self=*static_cast<Swap*>(user);
+  try{
+   const bool produced=self.metalFxProduced.exchange(false,std::memory_order_acq_rel);
+   if(produced){
+    FrameGenerationBridge::need(params->numGeneratedFrames==1,"MetalFX callback count");
+    self.metalFx->recordOutput(*params);
+    ++self.fg.generatedCallbacks;
+   }else params->numGeneratedFrames=0;
+   ++self.metalFxCallbacks;
+   if(params->frameID<6||params->frameID%60==0)
+    wfGame401::log("MFX_CALLBACK id=%llu generated=%u",
+        static_cast<unsigned long long>(params->frameID),params->numGeneratedFrames);
+   return FFX_API_RETURN_OK;
+  }catch(const std::exception& e){
+   ++self.fg.callbackFailures;
+   params->numGeneratedFrames=0;
+   wfGame401::log("ERROR MetalFX callback=%s",e.what());
+   return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+  }
+ }
+ void prepareMetalFx(ffxDispatchDescFrameGenerationPrepareV2 input,bool enabled,FfxApiResource clean){
+  const bool changed=fg.enabledLast!=enabled;
+  if(changed)fg.drain();
+  if(enabled){
+   input.reset=input.reset||changed;
+   metalFx->recordInputs(device,static_cast<ID3D12GraphicsCommandList*>(input.commandList),input,clean);
+  }else metalFx->discardInputs();
+  ffxConfigureDescFrameGeneration cfg{};
+  cfg.header.type=FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+  cfg.frameGenerationEnabled=enabled;
+  cfg.swapChain=fg.swap;
+  cfg.frameGenerationCallback=generateMetalFx;
+  cfg.frameGenerationCallbackUserContext=this;
+  cfg.generationRect={0,0,int(desc.Width),int(desc.Height)};
+  cfg.frameID=fg.frames;
+  // The mapped upload buffer is reused only after a fence on the graphics
+  // queue. The interpolation output copy must run on that same queue.
+  cfg.allowAsyncWorkloads=false;
+  FrameGenerationBridge::need(fg.configure(&fg.context,&cfg.header)==0,"configure MetalFX swapchain callback");
+  fg.enabledLast=enabled;
+  ++fg.frames;
+ }
+#endif
+#ifdef WF_FG402_MATCHED_TEST
+ wchar_t matchedOffPath[MAX_PATH]{};
+ ULONGLONG matchedPollAt=0;
+ bool matchedOff=false,matchedHasFsr=false;
+ bool matchedBypass(){
+  if(!matchedOffPath[0])return false;
+  const auto now=GetTickCount64();
+  if(now<matchedPollAt)return matchedOff;
+  matchedPollAt=now+100;
+  const DWORD attrs=GetFileAttributesW(matchedOffPath);
+  const bool off=attrs!=INVALID_FILE_ATTRIBUTES && !(attrs&FILE_ATTRIBUTE_DIRECTORY);
+  if(off!=matchedOff)wfGame401::log("MATCHED_FG bypass=%u",unsigned(off));
+  matchedOff=off;
+  return matchedOff;
+ }
+#endif
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
  PresentCounters counters;
 #endif
@@ -96,6 +175,13 @@ public:
  UINT actualWidth=0,actualHeight=0;
 #endif
  void prepareGame(ffxDispatchDescFrameGenerationPrepareV2 input,bool enabled,FfxApiResource clean={}){
+#ifdef WF_FG402_METALFX_LIVE
+  if(metalFx){
+   if(input.reset||!enabled)inputPacing.cut();
+   prepareMetalFx(input,enabled,clean);
+   return;
+  }
+#endif
 #ifdef WF_FG401_GAME
   if(test401){
    if(input.reset||!enabled)inputPacing.cut();
@@ -163,6 +249,13 @@ public:
    prepareGame(prepare,true,ffxApiGetResourceDX12(hudless,FFX_API_RESOURCE_STATE_COMPUTE_READ));
    capturedScene.store(hudless,std::memory_order_release);
    prepared=true;clearPending();
+#ifdef WF_FG402_INLINE_EARLY
+   if(test401 && wfGame401::earlySelected() && !wfHudTrace::edgeCopyRecording){
+    wfHudTrace::noteInline(this,list,color);
+    if(hudlessCaptures<4 || (hudlessCaptures+1)%120==0)
+     wfGame401::log("INLINE_CAPTURE id=%llu source=%s",fg.frames-1,boundary);
+   }
+#endif
   }catch(...){clearPending();throw;}
   if(++hudlessCaptures<=4||hudlessCaptures%128==0)fprintf(stderr,"FG_HUDLESS_CAPTURE count=%u source=current_backbuffer boundary=%s buffers=2 slot=%u width=%u height=%u\n",hudlessCaptures,boundary,slot,desc.Width,desc.Height);
   return true;
@@ -215,7 +308,14 @@ public:
  }
 
  DXGI_COLOR_SPACE_TYPE colorSpace=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
- Swap(ID3D12CommandQueue* q):queue(q){FrameGenerationBridge::check(queue->GetDevice(IID_PPV_ARGS(&device)),"FG game device");queue->AddRef();}
+ Swap(ID3D12CommandQueue* q):queue(q){
+  FrameGenerationBridge::check(queue->GetDevice(IID_PPV_ARGS(&device)),"FG game device");queue->AddRef();
+#ifdef WF_FG402_MATCHED_TEST
+  const auto length=GetEnvironmentVariableW(L"METAL_FG_MATCHED_OFF_PATH",matchedOffPath,MAX_PATH);
+  if(length<4 || length>=MAX_PATH || matchedOffPath[1]!=L':' || matchedOffPath[2]!=L'\\')
+   matchedOffPath[0]=0;
+#endif
+ }
  void idle(){
   ID3D12Fence* fence=nullptr;FrameGenerationBridge::check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"FG idle fence");
   HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
@@ -246,6 +346,11 @@ public:
 #endif
   capturedScene.store(nullptr,std::memory_order_release);
   disable();fg.drain();idle();releaseHudless();
+#ifdef WF_FG402_METALFX_LIVE
+  // This route always uses the same fixed-size SDK context. Its feed rejects
+  // other extents until the game returns to the supported mode.
+  if(metalFx){metalFx->discardInputs();return;}
+#endif
   if(fg.context){
    FrameGenerationBridge::need(fg.destroy(&fg.context,nullptr)==0,"FG game context destroy");
    fg.context=nullptr;
@@ -264,6 +369,9 @@ public:
 #if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
    if(test401&&startup401.state){
     try {fg.drain();}catch(...){startup401.retire(true);throw;}
+#ifdef WF_FG402_REFERENCE
+    startup401.state->referenceGpu.verifyDrained();
+#endif
     startup401.retire(true);
     FrameGenerationBridge::need(!startup401.state->worker.failed(),"async teardown");
    }
@@ -283,6 +391,9 @@ public:
   }catch(const std::exception& e){
    fprintf(stderr,"FG_GAME_QUARANTINE cleanup=%s resources_retained_until_process_exit=1\n",e.what());
    (void)fgOwner.release();
+#ifdef WF_FG402_METALFX_LIVE
+   (void)metalFx.release();
+#endif
    for(auto& copy:queueCaptures){copy.list.Detach();copy.allocator.Detach();}
    captureFence.Detach();inner=nullptr;device=nullptr;queue=nullptr;
   }
@@ -305,8 +416,33 @@ public:
   std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;
   FrameGenerationBridge::TimingScope timing(feedTiming,fg,"game_feed",begin);
   if(broken||!requested()||colorSpace!=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709||in.header.pNext||!in.depth.resource||!in.motionVectors.resource||!in.commandList||!in.renderSize.width||!in.renderSize.height||in.renderSize.width>desc.Width||in.renderSize.height>desc.Height){disable();return false;}
+#ifdef WF_FG402_MATCHED_TEST
+  if(test401 && matchedOffPath[0]){
+   matchedHasFsr=true;
+   if(matchedBypass()){
+    actualWidth=in.renderSize.width;
+    actualHeight=in.renderSize.height;
+    disable();
+    return false;
+   }
+  }
+#endif
   if(prepared||pendingPrepare){disable();fprintf(stderr,"FG_GAME_FALLBACK reason=multiple_upscales_before_present\n");return false;}
   UINT mapped=flags&(FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS|FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION|FFX_UPSCALE_ENABLE_DEPTH_INVERTED|FFX_UPSCALE_ENABLE_DEPTH_INFINITE);
+#ifdef WF_FG402_METALFX_LIVE
+  if(metalFxGame){
+   if(!wfMetalFxLive::D3D12::supportsGameFrame(desc,in,mapped)){
+    if(!metalFxUnsupported)
+     wfGame401::log("MFX_INPUT bypass=1 render=%ux%u display=%ux%u flags=%u dt_ms=%g",
+                    in.renderSize.width,in.renderSize.height,desc.Width,desc.Height,mapped,in.frameTimeDelta);
+    metalFxUnsupported=true;
+    disable();
+    return false;
+   }
+   if(metalFxUnsupported)wfGame401::log("MFX_INPUT bypass=0 render=%ux%u",in.renderSize.width,in.renderSize.height);
+   metalFxUnsupported=false;
+  }
+#endif
   // FG 4.0.1 reuses its maximum extent and drains on a profile change.
   // The legacy context follows the actual render size in either direction.
 #ifdef WF_FG401_GAME
@@ -362,7 +498,11 @@ public:
   input.commandList=in.commandList;input.renderSize=in.renderSize;input.jitterOffset=in.jitterOffset;input.motionVectorScale=in.motionVectorScale;input.frameTimeDelta=in.frameTimeDelta;input.reset=in.reset;input.cameraNear=in.cameraNear;input.cameraFar=in.cameraFar;input.cameraFovAngleVertical=in.cameraFovAngleVertical;input.viewSpaceToMetersFactor=in.viewSpaceToMetersFactor;input.depth=in.depth;input.motionVectors=in.motionVectors;
 #ifdef WF_FG401_GAME
   if(test401&&sizeChanged)input.reset=true;
-  if(test401 && !wfCamera401::handoff(queue,fg.frames,input)){
+  if(test401
+#ifdef WF_FG402_METALFX_LIVE
+      && !metalFx
+#endif
+      && !wfCamera401::handoff(queue,fg.frames,input)){
    // Never submit a guessed or stale view. The upscaler has already run.
    capturedScene.store(nullptr,std::memory_order_release);
    disable();
@@ -417,10 +557,38 @@ public:
 #ifdef WF_FG401_CUBE_TIMING
    const auto beforePresent=wfGame401::bench::us();
 #endif
+#ifdef WF_FG402_METALFX_LIVE
+   bool fxReady=false;
+   unsigned fxCallbacksBefore=0;
+   if(metalFxGame&&prepared&&((flags&DXGI_PRESENT_DO_NOT_WAIT)||
+      (params&&(params->DirtyRectsCount||params->pScrollRect||params->pScrollOffset))))disable();
+   if(metalFx&&prepared){
+    FrameGenerationBridge::need((metalFxGame||!params)&&!(flags&DXGI_PRESENT_DO_NOT_WAIT),"MetalFX Present contract");
+    Microsoft::WRL::ComPtr<ID3D12Resource> hud;
+    FrameGenerationBridge::check(inner->GetBuffer(inner->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&hud)),
+                                 "MetalFX current composited frame");
+    fxReady=metalFx->produce(queue,hud.Get());
+    metalFxProduced.store(fxReady,std::memory_order_release);
+    fxCallbacksBefore=metalFxCallbacks.load(std::memory_order_acquire);
+   }
+   const bool fxScheduled=metalFx&&prepared;
+#endif
 #ifdef WF_FG401_GAME
-   const bool pacedPair=prepared && !heldFrames && !(flags&DXGI_PRESENT_DO_NOT_WAIT);
+   const bool pacedPair=prepared && !heldFrames && !(flags&DXGI_PRESENT_DO_NOT_WAIT)
+#ifdef WF_FG402_METALFX_LIVE
+                           && (!metalFx||fxReady)
+#endif
+                           ;
 #endif
    if(!prepared)disable();auto hr=params?inner->Present1(interval,flags,params):fg.presentFrame(interval,flags);prepared=false;timing.error=FAILED(hr);
+#ifdef WF_FG402_METALFX_LIVE
+   if(fxScheduled){
+    const unsigned callbacks=metalFxCallbacks.load(std::memory_order_acquire)-fxCallbacksBefore;
+    FrameGenerationBridge::need(callbacks<=1 && (!fxReady||callbacks==1) &&
+       !metalFxProduced.load(std::memory_order_acquire) && fg.callbackFailures.load()==0,
+       "MetalFX callback did not consume the output inside Present");
+   }
+#endif
 #ifdef WF_FG401_ASYNC
    if(early){
     if(hr==DXGI_ERROR_WAS_STILL_DRAWING && (flags&DXGI_PRESENT_DO_NOT_WAIT) && early->registered){
@@ -444,6 +612,21 @@ public:
    if(test401){renderWidth=actualWidth;renderHeight=actualHeight;}
    if(test401&&heldFrames)mode="original401";
 #endif
+#ifdef WF_FG402_METALFX_LIVE
+   if(metalFx)mode="metalfx";
+#endif
+#ifdef WF_FG402_MATCHED_TEST
+   if(test401 && matchedOffPath[0]){
+    // Keep an already prepared frame on its original route. When the game
+    // has switched to SGSR this adapter sees no upscaler descriptor.
+    if(!matchedHasFsr && !pacedPair)matchedBypass();
+    if(matchedOff){
+     mode=matchedHasFsr?"compare_fsr":"compare_other";
+     if(!matchedHasFsr)renderWidth=renderHeight=0;
+    }
+    matchedHasFsr=false;
+   }
+#endif
    counters.sample(inner,hr,mode,desc.Width,desc.Height,renderWidth,renderHeight,
                    fg.generatedCallbacks.load(),fg.callbackFailures.load(),hudlessCaptures,missingHudlessReports);
    if(wfHudTrace::installed.load(std::memory_order_acquire))wfHudTrace::present(this,missed,captured,hr,fg.generatedCallbacks.load(),fg.callbackFailures.load());
@@ -452,8 +635,13 @@ public:
    if(paceInput!=InputMode::Off){
     wfGame401::MetalHandoff handoff;
 #ifdef WF_FG401_ASYNC
-    if(paceInput==InputMode::Overlap && hr==S_OK && pacedPair && fg.frames && startup401.state)
+    if(paceInput==InputMode::Overlap && hr==S_OK && pacedPair && fg.frames && startup401.state){
+#ifdef WF_FG402_REFERENCE
+     handoff=startup401.state->referenceGpu.handoff(fg.frames-1);
+#endif
+     if(!handoff.value)
      handoff=startup401.state->worker.handoff(fg.frames-1);
+    }
 #endif
     const auto policy=paceInput==InputMode::Overlap && !handoff.value?InputMode::Cadence:paceInput;
     auto plan=inputPacing.submit(wfGame401::inputUs(),fg.generatedCallbacks.load(),hr==S_OK,pacedPair,policy);
@@ -589,6 +777,23 @@ static bool createSwap(IDXGIFactory* factory,IUnknown* device,HWND hwnd,const DX
    if(!obj->amdQueueCapture||desc->Width!=3440||desc->Height!=1440||!originalFgLength)return false;
   }
 #endif
+#ifdef WF_FG402_METALFX_LIVE
+  if(Swap::metalFxRequested(obj->metalFxGame)){
+   FrameGenerationBridge::need(obj->test401&&desc->Format==DXGI_FORMAT_R8G8B8A8_UNORM,
+                               "MetalFX requires RGBA8 and the diagnostic adapter");
+   ffxCreateContextDescFrameGeneration options{};
+   options.displaySize={desc->Width,desc->Height};options.maxRenderSize={1720,720};
+   options.backBufferFormat=ffxApiGetSurfaceFormatDX12(desc->Format);
+   options.flags=FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
+   // The legacy provider configures the SDK swapchain. Its frame generation
+   // dispatch is never invoked when generateMetalFx owns the callback.
+   obj->fg.init(obj->device,options,dll.c_str(),false);
+   obj->contextFlags=FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+   obj->metalFx=std::make_unique<wfMetalFxLive::D3D12>(obj->metalFxGame);
+   wfGame401::log("MFX_MODE enabled=1");
+   if(obj->metalFxGame)wfGame401::log("MFX_GAME mode=performance source=fsr_camera");
+  }
+#endif
   obj->fg.openModule(dll.c_str());obj->fg.W=desc->Width;obj->fg.H=desc->Height;
   auto copy=*desc;obj->inner=obj->fg.makeSwap(hwnd,factory,obj->queue,&copy);
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
@@ -636,11 +841,17 @@ static bool createSwap(IDXGIFactory* factory,IUnknown* device,HWND hwnd,const DX
    if(obj->paceInput==wfGame401::InputPacing::Mode::Two)wfGame401::log("INPUT_POLICY enabled=2 target_lead=2 divisor=7 cap_us=5000");
    if(obj->paceInput==wfGame401::InputPacing::Mode::Cadence)wfGame401::log("INPUT_POLICY enabled=3 target_lead=2 fraction=32 cap_us=20000");
    if(obj->paceInput==wfGame401::InputPacing::Mode::Overlap)wfGame401::log("INPUT_POLICY enabled=4 target_lead=2 handoff=metal cap_us=20000");
-   wfCamera401::install(obj->device,obj->queue,wfGame401::log);
-   obj->startup401.begin<SdkScope>(obj->fg,obj->device,*desc);
+#ifdef WF_FG402_METALFX_LIVE
+   if(!obj->metalFx){
+#endif
+    wfCamera401::install(obj->device,obj->queue,wfGame401::log);
+    obj->startup401.begin<SdkScope>(obj->fg,obj->device,*desc);
 #ifdef WF_FG401_CUBE_TIMING
-   // Keep compiler work out of the first upscaler-only measurement.
-   obj->startup401.finish();
+    // Keep compiler work out of the first upscaler-only measurement.
+    obj->startup401.finish();
+#endif
+#ifdef WF_FG402_METALFX_LIVE
+   }
 #endif
   }
 #endif
@@ -737,6 +948,16 @@ static const char* wfFgQueue::captureQueueBoundary(ID3D12CommandQueue* queue,con
   wfGameFg::SdkScope scope;
   try{
    wfGame401::recordEarly(*swap->startup401.state,plan.target.Get());
+#ifdef WF_FG402_INLINE_EARLY
+   if(plan.preparedInline && (swap->fg.frames<=5 || swap->fg.frames%120==0))
+    wfGame401::log("INLINE_RECORD id=%llu registered=%u",swap->fg.frames-1,
+        unsigned(swap->startup401.state->early.registered));
+#ifdef WF_FG402_SPLIT_PRESENT
+   if(plan.preparedInline && plan.before==D3D12_RESOURCE_STATE_RENDER_TARGET &&
+      swap->startup401.state->early.registered && (swap->fg.frames<=5 || swap->fg.frames%120==0))
+    wfGame401::log("INLINE_PRESENT id=%llu recording=%u",swap->fg.frames-1,plan.recording);
+#endif
+#endif
   }catch(const std::exception& e){
    swap->broken=true;wfGame401::log("ERROR early_record=%s",e.what());
   }

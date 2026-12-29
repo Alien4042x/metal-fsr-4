@@ -98,10 +98,93 @@ struct Prepared {
     unsigned long long begin=0;
 #endif
 };
+#ifdef WF_FG402_REFERENCE
+class ReferenceGpu {
+    std::mutex mutex;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    std::array<UINT64,2> slots{};
+    HANDLE reuseEvent=nullptr;
+    UINT64 submitted=0, latestFrame=UINT64_MAX, reuseWaits=0;
+
+    UINT64 completed() const {
+        const auto value=fence->GetCompletedValue();
+        need(value!=UINT64_MAX && value<=submitted,"reference GPU fence completion");
+        return value;
+    }
+
+public:
+    ~ReferenceGpu(){if(reuseEvent)CloseHandle(reuseEvent);}
+
+    void init(ID3D12Device* device){
+        wchar_t flag[2]{},image[MAX_PATH]{};
+        if(GetEnvironmentVariableW(L"WF_CUBE_FG_GPU_FENCE",flag,2)!=1||flag[0]!=L'1')return;
+        const auto length=GetModuleFileNameW(nullptr,image,MAX_PATH);
+        const auto* name=length && length<MAX_PATH ? std::wcsrchr(image,L'\\') : nullptr;
+        need(name&&!_wcsicmp(name+1,L"profile-cube.exe"),"reference GPU fence is exclusive to Cube");
+        need(!GetEnvironmentVariableW(L"METAL_FG401_TRIPLET_DIR",nullptr,0),
+             "reference GPU fence trial does not capture triplets");
+        reuseEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        need(reuseEvent!=nullptr,"reference GPU slot event");
+        check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"reference GPU fence");
+    }
+
+    bool enabled() const {return fence.Get()!=nullptr;}
+
+    void beforeUiRecord(UINT64 id){
+        if(!enabled())return;
+        std::lock_guard<std::mutex> guard(mutex);
+        const auto prior=slots[id%slots.size()];
+        if(!prior || completed()>=prior)return;
+        // The CPU writes the descriptor heap in place. Wait only when reuse
+        // would overwrite a slot that the GPU has not finished consuming.
+        ++reuseWaits;
+        log("REFERENCE_GPU_REUSE_WAIT frame=%llu fence=%llu",id,prior);
+        check(fence->SetEventOnCompletion(prior,reuseEvent),"reference GPU slot reuse event");
+        need(WaitForSingleObject(reuseEvent,5000)==WAIT_OBJECT_0 && completed()>=prior,
+             "reference GPU slot reuse timeout");
+    }
+
+    void submit(ID3D12CommandQueue* q,ID3D12CommandList*const* commands,UINT64 id){
+        std::lock_guard<std::mutex> guard(mutex);
+        if(!queue)queue=q;
+        need(queue.Get()==q && id!=UINT64_MAX && (latestFrame==UINT64_MAX || id>latestFrame),
+             "reference GPU submission order");
+        DllNativeSplit::queueOriginal(q,1,commands);
+        // The SDK still signals and waits for its own presentation dependency
+        // after this submission returns. Our fence tracks the physical list for
+        // descriptor reuse and the input pacing policy.
+        const auto value=++submitted;
+        check(q->Signal(fence.Get(),value),"reference GPU queue signal");
+        slots[id%slots.size()]=value;
+        latestFrame=id;
+        log("REFERENCE_GPU frame=%llu fence=%llu",id,value);
+    }
+
+    MetalHandoff handoff(UINT64 id){
+        if(!enabled())return {};
+        std::lock_guard<std::mutex> guard(mutex);
+        if(!submitted || latestFrame!=id)return {};
+        return {nullptr,submitted,false,0,fence};
+    }
+
+    void verifyDrained(){
+        if(!enabled())return;
+        std::lock_guard<std::mutex> guard(mutex);
+        const auto value=completed();
+        need(value==submitted,"reference GPU SDK drain incomplete");
+        log("REFERENCE_GPU_TOTAL submitted=%llu completed=%llu reuse_waits=%llu",
+            submitted,value,reuseWaits);
+    }
+};
+#endif
 struct Session {
     TailTrial trial;
     Triplet triplet;
     UiReference ui;
+#ifdef WF_FG402_REFERENCE
+    ReferenceGpu referenceGpu;
+#endif
 #if defined(WF_FG401_CUBE_TIMING) || defined(WF_FG401_ASYNC)
     bench::Worker worker;
 #endif
@@ -231,17 +314,20 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
         // The swapchain does not see the game's upscale descriptor. Carry
         // the matching PrepareV2 cut through to Generate, including resume.
         fg.reset=fg.reset || record.reset;
+#ifdef WF_FG402_REFERENCE
+        s->referenceGpu.beforeUiRecord(fg.frameID);
+#endif
         s->ui.record(t.device,cmd,fg,record.clean);
 #ifdef WF_FG402_REFERENCE
         // Test the same SDK inputs through all 191 translated D3D12 PSOs.
-        // No Metal substitution or timing sample is allowed in this build.
+        // No Metal substitution is allowed on the reference path.
         if(t.variant==tail401::Fast){
             FgGroupList commands(cmd,f.trace);
             fg.commandList=static_cast<ID3D12GraphicsCommandList*>(&commands);
             auto rc=s->dispatch(ctx,&fg.header);
             need(!rc&&f.trace.count==196&&f.trace.executed==196,"reference graph count");
             for(unsigned p=0;p<191;++p)need(f.trace.order[p+5].pso==p,"reference graph order");
-            s->triplet.record(t.device,cmd,fg,record.reset,record.clean);
+            if(!s->referenceGpu.enabled())s->triplet.record(t.device,cmd,fg,record.reset,record.clean);
             s->submission=fg.frameID;
             t.pending.store(cmd,std::memory_order_release);
             return rc;
@@ -278,10 +364,16 @@ inline bool submit(ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists){
         auto& f=t.frames[t.current];
 #ifdef WF_FG402_REFERENCE
         if(t.variant==tail401::Fast){
-            need(!t.split&&n==1&&f.trace.executed==196,"reference list");
-            DllNativeSplit::queueOriginal(q,n,lists);
-            t.wait(q);
-            s->triplet.complete(s->submission);
+            need(!t.split&&n==1&&lists[0]==target&&f.trace.executed==196,"reference list");
+            if(s->referenceGpu.enabled())s->referenceGpu.submit(q,lists,s->submission);
+            else{
+                DllNativeSplit::queueOriginal(q,n,lists);
+                t.wait(q);
+                s->triplet.complete(s->submission);
+            }
+#ifdef WF_FG401_ASYNC
+            s->confirmEarly();
+#endif
             log("REFERENCE frame=%llu metal=0 dx12=191",s->submission);
             ++t.sequence;
             t.pending.store(nullptr,std::memory_order_release);
@@ -380,6 +472,10 @@ struct Startup {
         state->ui.init(device,d);
         need(metalFgShaderCache::prepare(device),"AMD shader cache");
         state->trial.init(device,"fast",false,true);
+#ifdef WF_FG402_REFERENCE
+        state->referenceGpu.init(device);
+        need(!state->referenceGpu.enabled()||state->trial.variant==tail401::Fast,"reference GPU graph mode");
+#endif
         wchar_t module[4096]{};
         auto n=GetModuleFileNameW(fg.module,module,4096);
         need(n&&n<4096,"FG module path");

@@ -8,6 +8,7 @@ struct GameArchive {
     unsigned hits=0, misses=0;
     bool ok=true;
     explicit GameArchive(id<MTLDevice> dev, NSString* folder):device(dev) {
+        if (!folder) return;
         url=[NSURL fileURLWithPath:[folder stringByAppendingPathComponent:@"game-fast-v1.metalarc"]];
         MTLBinaryArchiveDescriptor* desc=[MTLBinaryArchiveDescriptor new];
         if ([[NSFileManager defaultManager] fileExistsAtPath:url.path]) {

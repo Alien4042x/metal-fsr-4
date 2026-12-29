@@ -10,6 +10,10 @@
 #include <chrono>
 #include <string>
 #include <unistd.h>
+#ifdef WF_FG_PACKED_ASSETS
+#include <cstdlib>
+#include <mach-o/getsect.h>
+#endif
 
 namespace {
 using namespace tail401;
@@ -24,7 +28,7 @@ double copyTimed(void* dst,const void* src,size_t size) {
     memcpy(dst,src,size);
     return std::chrono::duration<double,std::milli>(Timer::now()-t).count();
 }
-constexpr bool compactPass(unsigned p) {
+[[maybe_unused]] constexpr bool compactPass(unsigned p) {
     return p==2 || p==4 || p==6 || p==10 || p==12 || p==14 ||
            p==57 || p==59 || p==86 || p==88 || p==119 ||
            (p>=121 && p<=142 && (p-121)%3==0) ||
@@ -37,7 +41,45 @@ constexpr bool compactPass(unsigned p) {
 #ifdef TAIL_CUBE_COUNTERS
 #include "../game/perf/counters.hpp"
 #endif
+#ifdef WF_FG402_CUBE_COST
+#include "../../fg402/network_cost.hpp"
+#endif
+#ifdef WF_FG_PACKED_ASSETS
+const uint8_t* assetSection(const char* section, unsigned long& size) {
+    Dl_info info{};
+    require(dladdr(reinterpret_cast<const void*>(&assetSection), &info) && info.dli_fbase,
+            "FG library location");
+    const auto* data = getsectiondata(static_cast<const mach_header_64*>(info.dli_fbase),
+                                      "__DATA_CONST", section, &size);
+    require(data && size, "missing embedded FG shader section");
+    return data;
+}
+
+NSDictionary* metalAssets() {
+    unsigned long size = 0;
+    const auto* bytes = assetSection("__fg_metal", size);
+    auto data = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(bytes) length:size freeWhenDone:NO];
+    id assets = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable
+                                                           format:nil error:nil];
+    require([assets isKindOfClass:NSDictionary.class] && [assets count] == passes(Fast),
+            "invalid embedded Metal shaders");
+    return assets;
+}
+
+NSString* archiveFolder() {
+    const auto* path = std::getenv("METAL_FG_CACHE_DIR");
+    auto folder = path ? [NSString stringWithUTF8String:path] :
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/Metal FSR 4/fg-4.0.2"];
+    if (![folder isAbsolutePath]) return nil;
+    return [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                                      attributes:nil error:nil] ? folder : nil;
+}
+#endif
 struct Graph {
+#ifdef WF_FG402_CUBE_COST
+    NetworkCost cost;
+    unsigned restored=0;
+#endif
 #ifdef TAIL_CUBE_COUNTERS
     PassCounters counter;
 #endif
@@ -46,18 +88,34 @@ struct Graph {
     Pipeline pso[last+1]{};
     Buffer scratch, weights, constants, source, decoded;
     unsigned next = 0, mode, expected;
-    explicit Graph(NSString* folder,unsigned m) : mode(m),expected(early(m)?beginEarly(m):start(m)) {
+    explicit Graph([[maybe_unused]] NSString* folder,unsigned m) : mode(m),expected(early(m)?beginEarly(m):start(m)) {
         require(mode>Control && mode<Modes && dev && queue, "Metal device or mode");
+#ifdef WF_FG_PACKED_ASSETS
+        require(m == Fast, "embedded shaders require fast mode");
+        auto assets = metalAssets();
+#endif
+#ifdef WF_FG402_CUBE_COST
+        cost.init(dev);
+#endif
 #ifdef TAIL_CUBE_COUNTERS
         counter.init(dev);
 #endif
 #ifdef TAIL_GAME_CACHE
         require(m==Fast,"game archive requires fast mode");
         const auto started=Timer::now();
+#ifdef WF_FG_PACKED_ASSETS
+        GameArchive cache(dev,archiveFolder());
+#else
         GameArchive cache(dev,folder);
+#endif
 #endif
         for (unsigned index=expected;index<=last;++index) @autoreleasepool {
             if (index>endEarly(mode) && index<start(mode)) continue;
+#ifdef WF_FG_PACKED_ASSETS
+            id data=assets[[NSString stringWithFormat:@"%u",index]];
+            require([data isKindOfClass:NSData.class], "missing embedded Metal shader");
+            auto source=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+#else
             NSString* sub=index<57 ? @"../stem/loops" : index<91 ? @"../front/loops" : index<=106 ? @"../early/loops" :
                 index<=earlyLast ? @"../middle/loops" :
                 (index==154 && mode==Fused ? @"resident" : @"loops");
@@ -67,6 +125,7 @@ struct Graph {
                 sub=@"fast";
             NSString* path=[folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@/%u.metal",sub,index]];
             NSString* source=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+#endif
             require(source!=nil,"missing source");
             NSError* error=nil;
             // The final reduction across the two SIMD groups adds three
@@ -149,12 +208,23 @@ struct Graph {
         const unsigned end=prefix?last:endEarly(mode);
         auto cb=[queue commandBuffer];
         require(cb!=nil,"next Metal buffer");
+#ifdef WF_FG402_CUBE_COST
+        const unsigned stage=prefix?1:0;
+        restored=0;
+        if(cost.restoring(stage,next+(prefix?0:1)))
+            preparedCount=restored=cost.restore(cb,scratch,stage,end+1-begin);
+        else
+#endif
         preparedCount=encode(cb,scratch,begin,end,false);
         preparedFirst=begin;
         prepared=cb;
     }
 #endif
     void run(Args& a) {
+#ifdef WF_FG402_CUBE_COST
+        const auto startCost=Timer::now();
+        const unsigned activeRestore=restored;
+#endif
         const bool prefix=expected<=earlyLast;
         const unsigned end=prefix?endEarly(mode):last;
         require(a.mode==mode && a.frame==next && a.firstPass==expected && a.src && a.dst &&
@@ -169,7 +239,11 @@ struct Graph {
                 for(unsigned row=0;row<9*16;++row)
                     for(unsigned k=8;k<16;++k)
                         require(w[plane*4608+2304+16*row+k]==0,"154 padding changed");
+#ifdef WF_FG402_CUBE_COST
+            fprintf(cost.events,"CUBE_PINNED zero_weights=2304\n");
+#else
             fprintf(stderr,"CUBE_PINNED zero_weights=2304\n");
+#endif
 #endif
             weights=[dev newBufferWithBytes:(const void*)a.weights length:weightsSize options:MTLResourceStorageModeShared];
         }
@@ -243,7 +317,11 @@ struct Graph {
             require(preparedFirst==expected && preparedCount==end+1-expected,"prepared range");
             a.dispatched=preparedCount;
             prepared=nil;
+#ifdef WF_FG402_CUBE_COST
+            if(a.frame==1)fprintf(cost.events,"FG402_PREPARED first=%u count=%u frame=1\n",expected,preparedCount);
+#else
             if(a.frame==1)fprintf(stderr,"FG402_PREPARED first=%u count=%u frame=1\n",expected,preparedCount);
+#endif
         } else {
             require(!a.frame && prefix,"missing prepared Metal buffer");
             a.dispatched=encode(cb,working,expected,end,false);
@@ -272,6 +350,10 @@ struct Graph {
 #endif
         a.gpuMs=(cb.GPUEndTime-cb.GPUStartTime)*1000;
         require(cb.GPUStartTime>0 && a.gpuMs>0 && std::isfinite(a.gpuMs),"Metal interval");
+#ifdef WF_FG402_CUBE_COST
+        cost.record(a,prefix?0:1,working,activeRestore,
+                    std::chrono::duration<double,std::milli>(Timer::now()-startCost).count());
+#endif
         if (!mapped(mode)) a.copyOutMs=copyTimed((void*)a.dst,scratch.contents,a.size);
         if (!prefix) ++next;
         expected=(!prefix && early(mode))?beginEarly(mode):start(mode);
@@ -286,6 +368,16 @@ int32_t invoke(void* pointer) {
             if (!p || p->version!=tail401::bridgeVersion || p->length!=sizeof(Args)) return 1;
             p->completed=p->dispatched=0;
             p->gpuMs=p->copyInMs=p->copyOutMs=0;
+#ifdef WF_FG_PACKED_ASSETS
+            if (p->op == readDxilAssets) {
+                unsigned long size = 0;
+                const auto* data = assetSection("__fg_dxil", size);
+                p->src = reinterpret_cast<uintptr_t>(data);
+                p->size = size;
+                p->completed = 1;
+                return 0;
+            }
+#endif
             if (p->op==0 && !live) {
                 Dl_info info{};
                 require(dladdr((const void*)&invoke,&info) && info.dli_fname,"library location");

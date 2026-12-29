@@ -17,6 +17,7 @@ constexpr uint64_t scratchSize = 232915648, transfer = 64ull << 20;
 #endif
 constexpr uint64_t backing = (scratchSize + 65535) & ~65535ull;
 enum Mode : uint32_t { Control, Metal, Wide, Direct, Dual, Fused, Both, Front, Matrix, Middle, Tiles, Stem, Shared, Fast, Modes };
+constexpr uint32_t readDxilAssets = 3;
 constexpr const char* names[] = {"control","metal","wide","direct","dual","fused","both","front","matrix","middle","tiles","stem","shared","fast"};
 constexpr bool inPlace(unsigned mode) { return mode==Shared || mode==Fast; }
 constexpr bool stem(unsigned mode) { return mode==Stem || inPlace(mode); }

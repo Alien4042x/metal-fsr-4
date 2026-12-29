@@ -41,6 +41,9 @@ struct EdgePlan {
     const void* owner = nullptr;
     bool runtime = false;
     UINT64 serial = 0;
+#ifdef WF_FG402_INLINE_EARLY
+    bool preparedInline = false;
+#endif
 };
 
 static bool observing() {
@@ -96,6 +99,31 @@ static unsigned recordingId(const void* list) {
     auto* entry = find(list);
     return entry ? entry->id : 0;
 }
+
+#ifdef WF_FG402_INLINE_EARLY
+// A pre-UI copy may already be part of the upscale continuation or the
+// next HUD list. Track one recording, without retaining its command list.
+static struct InlineCapture {
+    const void* list = nullptr;
+    unsigned id = 0, draws = 0;
+    UINT64 serial = 0;
+#ifdef WF_FG402_SPLIT_PRESENT
+    const void* finalList = nullptr;
+    bool follow = false;
+#endif
+    bool matches(const Recording* entry, D3D12_RESOURCE_STATES end=D3D12_RESOURCE_STATE_PRESENT) const {
+        return list && serial==runtimeSerial && entry && entry->list==list && entry->id==id &&
+               entry->draws>draws && entry->stateKnown && !entry->unsafe &&
+               entry->last==end;
+    }
+} inlineCapture;
+
+static void noteInline(const void* owner,List* list,ID3D12Resource* target) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if(!runtimeEnabled || owner!=swap || target!=edgeTarget.Get() || edgeAttempted)return;
+    if(auto* entry=find(list))inlineCapture={list,entry->id,entry->draws,runtimeSerial};
+}
+#endif
 
 using Reset = HRESULT (STDMETHODCALLTYPE*)(List*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 using ClearState = void (STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
@@ -384,6 +412,28 @@ static EdgePlan submit(ID3D12CommandQueue* submittedOn, UINT count, ID3D12Comman
         record("submit","list=%p recording=%u index=%u total=%u",
                static_cast<void*>(lists[i]),recordingId(lists[i]),i,count);
     if (!edgeTarget || edgeAttempted || !count) return {};
+#ifdef WF_FG402_SPLIT_PRESENT
+    // A copy in the continuation can precede both the HUD and a separate
+    // PRESENT barrier. Never issue another copy or register on a partial chain.
+    if(inlineCapture.follow){
+        const auto* entry=count==1 ? find(lists[0]) : nullptr;
+        edgeAttempted=true;
+        if(!tailQueued || !inlineCapture.matches(find(fsrTail),D3D12_RESOURCE_STATE_RENDER_TARGET) ||
+           !entry || entry->unsafe || !entry->stateKnown || entry->list==fsrHead || entry->list==fsrTail ||
+           entry->first!=D3D12_RESOURCE_STATE_RENDER_TARGET)return {};
+        if(afterHead==1 && entry->draws && entry->last==D3D12_RESOURCE_STATE_RENDER_TARGET){
+            edgeAttempted=false;
+            ++afterHead;
+            return {};
+        }
+        if(((afterHead==1 && entry->draws) || (afterHead==2 && !entry->draws)) &&
+           entry->last==D3D12_RESOURCE_STATE_PRESENT){
+            inlineCapture.finalList=entry->list;
+            return {edgeTarget,entry->first,entry->last,frame,entry->id,swap,true,runtimeSerial,true};
+        }
+        return {};
+    }
+#endif
     if (afterHead == 1) {
         ++afterHead;
         const auto* entry = count == 1 ? find(lists[0]) : nullptr;
@@ -391,6 +441,9 @@ static EdgePlan submit(ID3D12CommandQueue* submittedOn, UINT count, ID3D12Comman
             entry->stateKnown && !entry->unsafe && submittedState == entry->first &&
             (!runtimeEnabled || tailQueued)) {
             plan = {edgeTarget,submittedState,entry->last,frame,entry->id,swap,runtimeEnabled,runtimeSerial};
+#ifdef WF_FG402_INLINE_EARLY
+            plan.preparedInline=runtimeEnabled && inlineCapture.matches(entry);
+#endif
             edgeAttempted = true;
             record("edge_candidate","list=%p recording=%u before=%u after=%u draws=%u format=%u width=%llu height=%u",
                    static_cast<void*>(lists[0]),entry->id,unsigned(plan.before),unsigned(plan.after),entry->draws,
@@ -406,6 +459,20 @@ static EdgePlan submit(ID3D12CommandQueue* submittedOn, UINT count, ID3D12Comman
             if (lists[i] != fsrHead) continue;
             const auto* tail = fsrTail ? find(fsrTail) : nullptr;
             afterHead = 1;
+#ifdef WF_FG402_INLINE_EARLY
+            // A split has one logical head. The continuation is submitted
+            // by the upscaler inside downstream(), never as a second hook.
+            if(runtimeEnabled && count==1 && inlineCapture.matches(tail)){
+                edgeAttempted=true;
+                return {edgeTarget,tail->first,tail->last,frame,tail->id,swap,true,runtimeSerial,true};
+            }
+#ifdef WF_FG402_SPLIT_PRESENT
+            if(runtimeEnabled && count==1 && inlineCapture.matches(tail,D3D12_RESOURCE_STATE_RENDER_TARGET)){
+                inlineCapture.follow=true;
+                return {};
+            }
+#endif
+#endif
             submittedStateKnown = count == 1 && tail && tail->draws && tail->stateKnown && !tail->unsafe;
             if (runtimeEnabled && submittedStateKnown)
                 submittedStateKnown = tail->draws == 1 && tail->fullscreenTriangle && !tail->geometryBarrier &&
@@ -427,6 +494,20 @@ static bool needsSubmissionOrder(ID3D12CommandQueue* submittedOn) {
 
 static bool current(const EdgePlan& plan) {
     std::lock_guard<std::mutex> lock(mutex);
+#ifdef WF_FG402_INLINE_EARLY
+    if(plan.preparedInline){
+        if(!tailQueued)return false;
+#ifdef WF_FG402_SPLIT_PRESENT
+        if(inlineCapture.follow){
+            const auto* last=inlineCapture.finalList ? find(inlineCapture.finalList) : nullptr;
+            if(!last || last->id!=plan.recording || last->unsafe || !last->stateKnown ||
+               last->last!=D3D12_RESOURCE_STATE_PRESENT ||
+               !inlineCapture.matches(find(fsrTail),D3D12_RESOURCE_STATE_RENDER_TARGET))return false;
+        }else
+#endif
+        if(inlineCapture.id!=plan.recording || !inlineCapture.matches(find(inlineCapture.list)))return false;
+    }
+#endif
     return swap == plan.owner && edgeTarget.Get() == plan.target.Get() && runtimeSerial == plan.serial;
 }
 
@@ -455,6 +536,9 @@ static void submittedTail(ID3D12CommandQueue* submittedOn, List* head, List* tai
 }
 
 static void clearEdge() {
+#ifdef WF_FG402_INLINE_EARLY
+    inlineCapture={};
+#endif
     runtimeQueue.store(nullptr,std::memory_order_release);
     edgeTarget.Reset();
     tailQueued = false;

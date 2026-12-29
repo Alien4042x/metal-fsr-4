@@ -47,3 +47,16 @@ Use `$package/lib/` with the [Hedera quick start](../README.md#quick-start).
 For distribution, archive the contents of `$package` so the binaries ship
 with the [project license](../LICENSE) and
 [third-party notices](../licenses/THIRD-PARTY-NOTICES.txt).
+
+## AMD Frame Generation add-on
+
+Initialize the pinned SDK submodule and provide the verified loose-file
+FG 4.0.2 ZIP, including its shader manifest and license notices.
+
+```sh
+python3 -B experimental/fg402/pack_release.py "$loose_fg_zip" "$packed_fg_zip"
+```
+
+The packed ZIP supplies its own Steam launch instructions. For an engine
+build, stage it with Hedera's FG patch and add-on staging script. The packer
+checks the SDK header and shader asset digests before building the ZIP.

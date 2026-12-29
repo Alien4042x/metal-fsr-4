@@ -5,6 +5,17 @@ namespace wfGame401 {
 // Limit CPU lead at the return from Present. The engine, not this DLL,
 // owns input sampling and the point at which the HUD lists are submitted.
 struct InputPacing {
+#ifdef WF_FG402_TAIL_PAIR
+    // Hidden Cube only. Each 96-input load contains both policies. Swap
+    // the order every two loads so neither policy always runs second.
+    static constexpr bool tailTrial(std::uint64_t job){
+#ifdef WF_FG402_TAIL_FIXED
+        return job!=0;
+#else
+        return job && ((job-1)/48%2 != (job-1)/192%2);
+#endif
+    }
+#endif
     using Tick = std::int64_t;
     enum class Mode { Off, Fraction, Two, Cadence, Overlap };
     struct Plan {

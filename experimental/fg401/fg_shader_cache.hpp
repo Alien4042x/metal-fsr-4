@@ -12,10 +12,18 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef WF_FG_PACKED_ASSETS
+#include "tail/abi.hpp"
+#include "../../src/bridge/wine_unix_dispatch.hpp"
+#include <array>
+#include <winternl.h>
+#endif
 
 namespace metalFgShaderCache {
 struct ShaderEntry { size_t originalSize; const char* sourceHash; const char* targetHash; };
-#ifdef WF_FG401_VARIANT
+#if defined(WF_FG_PACKED_ASSETS)
+#include "../fg402/packed_shader_manifest.hpp"
+#elif defined(WF_FG401_VARIANT)
 #include "variant_manifest.hpp"
 #else
 #include "fg_shader_cache_manifest.hpp"
@@ -24,13 +32,18 @@ using CreateCompute = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
 static std::atomic<CreateCompute> original{nullptr};
 static std::mutex installMutex;
+#ifndef WF_FG_PACKED_ASSETS
 static std::wstring cachePath;
+#endif
 static std::atomic<unsigned> replaced{0};
 static void** hookedTable = nullptr;
 // This probe creates exactly one provider context and keeps it alive until
 // after the trace. Associate the command list's PSOs with manifest hashes,
 // independently of creation order.
 static constexpr UINT shaderCount=sizeof(shaderEntries)/sizeof(shaderEntries[0]);
+#ifdef WF_FG_PACKED_ASSETS
+static std::array<std::vector<unsigned char>, shaderCount> packedShaders;
+#endif
 static std::atomic<void*> pipelines[shaderCount]{};
 static UINT shaderIndex(ID3D12PipelineState* state){
     if(state)for(UINT i=0;i<shaderCount;++i)
@@ -71,6 +84,63 @@ static bool readFile(const std::wstring& path, std::vector<unsigned char>& bytes
     CloseHandle(file);
     return ok;
 }
+
+#ifdef WF_FG_PACKED_ASSETS
+static bool unpackShaders(const unsigned char* data, size_t remaining) {
+    constexpr char magic[] = "FGDXIL01";
+    if (remaining < sizeof(magic)-1 || std::memcmp(data,magic,sizeof(magic)-1)) return false;
+    data += sizeof(magic)-1;
+    remaining -= sizeof(magic)-1;
+    decltype(packedShaders) shaders;
+    for (size_t count = 0; count < 78; ++count) {
+        constexpr size_t header = 64 + sizeof(uint32_t);
+        if (remaining < header) return false;
+        const ShaderEntry* entry = nullptr;
+        for (const auto& candidate : shaderEntries)
+            if (candidate.targetHash && !std::memcmp(data,candidate.sourceHash,64)) {
+                entry = &candidate;
+                break;
+            }
+        uint32_t size = 0;
+        std::memcpy(&size,data+64,sizeof(size));
+        if (!entry || !size || size > remaining-header) return false;
+        auto& binary = shaders[entry-shaderEntries];
+        char hash[65]{};
+        if (!binary.empty() || !sha256(data+header,size,hash) || std::strcmp(hash,entry->targetHash))
+            return false;
+        binary.assign(data+header,data+header+size);
+        data += header+size;
+        remaining -= header+size;
+    }
+    if (remaining) return false;
+    packedShaders.swap(shaders);
+    return true;
+}
+
+static bool loadPackedShaders() {
+    using Query = LONG(NTAPI*)(HANDLE,const void*,int,void*,SIZE_T,SIZE_T*);
+    auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto query = reinterpret_cast<Query>(GetProcAddress(ntdll,"NtQueryVirtualMemory"));
+    auto dispatch = wineUnixDispatch(ntdll);
+    wchar_t path[4096]{};
+    const auto length = GetEnvironmentVariableW(L"WF_FG401_TAIL_LIB",path,4096);
+    if (!query || !dispatch || !length || length >= 4096) return false;
+    UNICODE_STRING name{USHORT(length*2),USHORT(length*2+2),path};
+    uint64_t handles[2]{};
+    if (query(GetCurrentProcess(),&name,1002,handles,sizeof(handles),nullptr) || !handles[0] || !handles[1])
+        return false;
+    tail401::Args args{};
+    args.version = tail401::bridgeVersion;
+    args.length = sizeof(args);
+    args.op = tail401::readDxilAssets;
+    const auto rc = dispatch(handles[1],0,&args);
+    bool ok = !rc && args.completed == 1 && args.src && args.size <= 128*1024*1024 &&
+              unpackShaders(reinterpret_cast<const unsigned char*>(args.src),args.size);
+    if (query(GetCurrentProcess(),&handles[0],1004,nullptr,0,nullptr)) ok = false;
+    if (ok) std::fprintf(stderr,"FG402_EMBEDDED_DXIL verified=78\n");
+    return ok;
+}
+#endif
 
 static bool isAmdShaderCaller(void* returnAddress) {
     HMODULE caller = nullptr;
@@ -116,6 +186,10 @@ static HRESULT STDMETHODCALLTYPE intercept(ID3D12Device* device,
         return hr;
     };
     if (!entry->targetHash) return compile(desc);
+#ifdef WF_FG_PACKED_ASSETS
+    const auto& binary = packedShaders[entry-shaderEntries];
+    if (binary.empty()) return E_FAIL;
+#else
     std::vector<unsigned char> binary;
     std::wstring file = cachePath + L"\\";
     for (const char* c = source; *c; ++c) file.push_back(*c);
@@ -130,6 +204,7 @@ static HRESULT STDMETHODCALLTYPE intercept(ID3D12Device* device,
         std::fprintf(stderr, "METAL_FG401 shader integrity failed %s\n", source);
         return E_FAIL;
     }
+#endif
     auto replacement = *desc;
     replacement.CS = {binary.data(), binary.size()};
     replacement.CachedPSO = {nullptr, 0};
@@ -158,6 +233,12 @@ static bool prepare(ID3D12Device* device) {
         std::fprintf(stderr, "METAL_FG401 provider hash mismatch; shader hook disabled\n");
         return false;
     }
+#ifdef WF_FG_PACKED_ASSETS
+    if (!loadPackedShaders()) {
+        std::fprintf(stderr,"FG402 embedded DXIL verification failed\n");
+        return false;
+    }
+#else
     wchar_t root[4096]{};
     DWORD n = GetEnvironmentVariableW(L"METAL_FG401_ASSET_ROOT", root, 4096);
     if (n >= 4096) return false;
@@ -197,11 +278,14 @@ static bool prepare(ID3D12Device* device) {
             return false;
         }
     }
+#endif
     if (!table || !table[11] || table[11] == reinterpret_cast<void*>(&intercept)) return false;
     DWORD previous = 0;
     if (!VirtualProtect(table + 11, sizeof(void*), PAGE_READWRITE, &previous)) return false;
     auto next = reinterpret_cast<CreateCompute>(table[11]);
+#ifndef WF_FG_PACKED_ASSETS
     cachePath = path;
+#endif
     original.store(next, std::memory_order_release);
     table[11] = reinterpret_cast<void*>(&intercept);
     hookedTable = table;

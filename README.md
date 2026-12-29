@@ -64,6 +64,14 @@ The source build uses the pinned AMD FSR SDK 2.4.0 and compiles the Windows
 adapter with LLVM-MinGW.
 [Build guide](docs/build.md) · [LLVM-MinGW releases](https://github.com/mstorsjo/llvm-mingw/releases)
 
+## AMD Frame Generation
+
+The optional KCD2 add-on pairs AMD FG 4.0.2 with FSR 4.1.2. Both FG shader
+sets ship inside `metal-fg.dylib`. The add-on needs Hedera's
+process-scoped DXGI patch and a per-game launch profile. The ZIP README
+lists the environment variables for Steam and the game.
+[FG build instructions](docs/build.md#amd-frame-generation-add-on)
+
 ## License
 
 The original project code is licensed under [GPL-3.0-only](LICENSE).

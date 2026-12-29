@@ -1,6 +1,21 @@
 #include "input_pacing.hpp"
 #include <cassert>
 int main() {
+#ifdef WF_FG402_TAIL_PAIR
+    using Timing=wfGame401::InputPacing;
+    assert(!Timing::tailTrial(0));
+    for(unsigned input=0;input<768;++input){
+#ifdef WF_FG402_TAIL_FIXED
+        assert(Timing::tailTrial(input+1));
+#else
+        assert(Timing::tailTrial(input+1)==("ABABBABA"[input/48%8]=='B'));
+#endif
+    }
+    const Timing::Plan fence{12,1000,17000,17000};
+    assert(fence.wait(10,16999) && !fence.wait(10,16999,true));
+    assert(fence.wait(9,16999,true) && !fence.wait(9,17000));
+    assert(!fence.wait(11,1000));
+#endif
     using Stage=wfGame401::InputPacing::Adaptive;
     const wfGame401::InputPacing::Plan plan{4,40000,54000,56500};
     Stage adaptive;

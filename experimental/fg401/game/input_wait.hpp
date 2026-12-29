@@ -81,9 +81,17 @@ struct MetalHandoff {
     UINT64 value=0;
     bool firstStage=false;
     InputPacing::Tick entered=0;
+#ifdef WF_FG402_REFERENCE
+    Microsoft::WRL::ComPtr<ID3D12Fence> gpuFence{};
+#endif
 };
 inline void waitForInput(IDXGISwapChain4* chain,InputPacing::Plan plan,unsigned id,const MetalHandoff& handoff) {
     if(plan.limit==plan.start)return;
+#ifdef WF_FG402_TAIL_PAIR
+    // A delayed job may use the remaining budget, never extend the cap.
+    const bool tail=InputPacing::tailTrial(handoff.value);
+    if(tail)plan.releaseTwo=plan.limit;
+#endif
     unsigned first=0,count=0;
     const auto policy=handoff.completed?MetalProgress::mode(id):'A';
 #ifdef WF_FG402_CUBE
@@ -100,14 +108,51 @@ inline void waitForInput(IDXGISwapChain4* chain,InputPacing::Plan plan,unsigned 
         }
         if(!poll)first=count;
         auto now=inputUs();
-        const bool waiting=plan.wait(count,now);
-        const bool done=handoff.completed && handoff.completed->epoch.load(std::memory_order_acquire)>=handoff.value;
+        bool done=handoff.completed && handoff.completed->epoch.load(std::memory_order_acquire)>=handoff.value;
+#ifdef WF_FG402_REFERENCE
+        if(handoff.gpuFence){
+            const auto completed=handoff.gpuFence->GetCompletedValue();
+            need(completed!=UINT64_MAX,"reference GPU input fence");
+            done=completed>=handoff.value;
+        }
+#endif
         if(adaptive && !stage.target)
             stage.observe(plan,now,count,handoff.value,handoff.entered,
                           handoff.completed->firstSample.load(std::memory_order_acquire));
         const auto release=adaptive?stage.release(now,done):done;
+#ifdef WF_FG402_QUEUE_WAKE
+        // This advances only the two-output pacing deadline. The worker
+        // still signals its epoch after the last GPU fence. The first
+        // sample is tagged so an earlier job cannot open the next gate.
+        const bool backlog=plan.expected-first>2;
+        if(tail && !adaptive && handoff.completed && !stage.target && !done &&
+           (WF_FG402_QUEUE_WAKE==1 || !backlog)){
+            stage.observe(plan,now,count,handoff.value,handoff.entered,
+                          handoff.completed->firstSample.load(std::memory_order_acquire));
+            if(stage.target){
+                stage.target=std::min(plan.releaseTwo,stage.first+3400);
+                plan.releaseTwo=stage.target;
+            }
+        }
+#endif
+        const bool waiting=plan.wait(count,now);
         const auto deadline=stage.target?stage.target:plan.releaseTwo;
         if(!plan.wait(count,now,release)){
+#ifdef WF_FG402_QUEUE_WAKE
+            if(id%16==8)log("QUEUE_WAKE id=%u first=%lld budget=%lld",id,
+                (long long)(stage.target?stage.first-plan.start:0),(long long)(plan.releaseTwo-plan.start));
+#if WF_FG402_QUEUE_WAKE == 2
+            // Sample consecutive jobs to expose alternating queue depth.
+            if(id%16==8 || id%16==9)log("QUEUE_GUARD id=%u epoch=%llu prior=%u left=%u early=%u",id,
+                handoff.value,plan.expected-first,plan.expected-count,
+                unsigned(stage.target && !done && plan.expected-count==2 && now<plan.limit));
+#endif
+#endif
+#ifdef WF_FG402_TAIL_PAIR
+            if(id%16==8)log("TAIL_GATE id=%u epoch=%llu fence=%u done=%u left=%u us=%lld cap=%lld",
+                id,handoff.value,unsigned(tail),unsigned(done),plan.expected-count,
+                (long long)(now-plan.start),(long long)(plan.limit-plan.start));
+#endif
             if(id<=5||id%60==0)
                 log("INPUT_PACE id=%u before=%u after=%u wait_us=%lld budget_us=%lld cap_us=%lld",id,
                     plan.expected-first,plan.expected-count,static_cast<long long>(now-plan.start),

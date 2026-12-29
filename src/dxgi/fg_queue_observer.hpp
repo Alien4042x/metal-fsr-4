@@ -60,6 +60,13 @@ static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3
 #if defined(WF_FG401_HUD_TIMING) || defined(WF_FG401_ASYNC)
     bool markHud=false;
 #endif
+#ifdef WF_FG402_INLINE_EARLY
+    if(plan.preparedInline){
+        // The copy and PrepareV2 were already recorded. Never issue them
+        // again. Registration must follow the actual HUD submission.
+        markHud=true;
+    }else
+#endif
     if (plan.runtime) {
         wfHudTrace::edgeCopyRecording = true;
         const char* result = captureQueueBoundary(queue,plan);
