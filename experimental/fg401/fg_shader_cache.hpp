@@ -44,6 +44,25 @@ static constexpr UINT shaderCount=sizeof(shaderEntries)/sizeof(shaderEntries[0])
 #ifdef WF_FG_PACKED_ASSETS
 static std::array<std::vector<unsigned char>, shaderCount> packedShaders;
 #endif
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+struct NativeInstall { HMODULE provider; HMODULE owner; const std::wstring& directory; };
+static std::atomic<HMODULE> nativeProvider{nullptr};
+static std::atomic<bool> nativeReady{false};
+static thread_local bool nativeScope = false;
+
+static BOOL setNativeScope(BOOL enabled) noexcept {
+    const bool previous = nativeScope;
+    nativeScope = enabled && nativeReady.load(std::memory_order_acquire);
+    return previous;
+}
+
+static bool pinModule(HMODULE module) noexcept {
+    HMODULE pinned = nullptr;
+    return module && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                       reinterpret_cast<LPCWSTR>(module), &pinned) && pinned == module;
+}
+#endif
 static std::atomic<void*> pipelines[shaderCount]{};
 static UINT shaderIndex(ID3D12PipelineState* state){
     if(state)for(UINT i=0;i<shaderCount;++i)
@@ -117,13 +136,11 @@ static bool unpackShaders(const unsigned char* data, size_t remaining) {
     return true;
 }
 
-static bool loadPackedShaders() {
+static bool loadPackedShaders(wchar_t* path, size_t length) {
     using Query = LONG(NTAPI*)(HANDLE,const void*,int,void*,SIZE_T,SIZE_T*);
     auto ntdll = GetModuleHandleW(L"ntdll.dll");
     auto query = reinterpret_cast<Query>(GetProcAddress(ntdll,"NtQueryVirtualMemory"));
     auto dispatch = wineUnixDispatch(ntdll);
-    wchar_t path[4096]{};
-    const auto length = GetEnvironmentVariableW(L"WF_FG401_TAIL_LIB",path,4096);
     if (!query || !dispatch || !length || length >= 4096) return false;
     UNICODE_STRING name{USHORT(length*2),USHORT(length*2+2),path};
     uint64_t handles[2]{};
@@ -140,15 +157,27 @@ static bool loadPackedShaders() {
     if (ok) std::fprintf(stderr,"FG402_EMBEDDED_DXIL verified=78\n");
     return ok;
 }
+
+static bool loadPackedShaders() {
+    wchar_t path[4096]{};
+    return loadPackedShaders(path, GetEnvironmentVariableW(L"WF_FG401_TAIL_LIB", path, ARRAYSIZE(path)));
+}
 #endif
 
 static bool isAmdShaderCaller(void* returnAddress) {
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    const auto provider = nativeProvider.load(std::memory_order_acquire);
+    if (provider && !nativeScope) return false;
+#endif
     HMODULE caller = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                              reinterpret_cast<LPCWSTR>(returnAddress), &caller))
         return false;
 #ifdef WF_FG402_CUBE
+#ifdef WF_FG_PACKED_ASSETS
+    if (provider) return caller == provider;
+#endif
     return caller==GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll");
 #else
     wchar_t name[4096]{};
@@ -217,12 +246,25 @@ static HRESULT STDMETHODCALLTYPE intercept(ID3D12Device* device,
     return hr;
 }
 
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+static bool prepare(ID3D12Device* device, const NativeInstall* native = nullptr) {
+#else
 static bool prepare(ID3D12Device* device) {
+#endif
     if (!device) return false;
     std::lock_guard<std::mutex> guard(installMutex);
     void** table = *reinterpret_cast<void***>(device);
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    if (original.load(std::memory_order_acquire)) {
+        const auto installed = nativeProvider.load(std::memory_order_relaxed);
+        if (table != hookedTable || !table || table[11] != reinterpret_cast<void*>(&intercept)) return false;
+        return native ? installed == native->provider && nativeReady.load(std::memory_order_acquire) : !installed;
+    }
+    HMODULE provider = native ? native->provider : GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll");
+#else
     if (original.load(std::memory_order_acquire)) return table == hookedTable;
     HMODULE provider = GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll");
+#endif
     wchar_t providerFile[4096]{};
     if (!provider || !GetModuleFileNameW(provider, providerFile, 4096)) return false;
     std::vector<unsigned char> providerBytes;
@@ -234,7 +276,12 @@ static bool prepare(ID3D12Device* device) {
         return false;
     }
 #ifdef WF_FG_PACKED_ASSETS
+#ifdef WF_FG402_CUBE
+    auto path = native ? L"\\??\\" + native->directory + L"metal-fg.dylib" : std::wstring{};
+    if (!(native ? loadPackedShaders(path.data(), path.size()) : loadPackedShaders())) {
+#else
     if (!loadPackedShaders()) {
+#endif
         std::fprintf(stderr,"FG402 embedded DXIL verification failed\n");
         return false;
     }
@@ -280,6 +327,41 @@ static bool prepare(ID3D12Device* device) {
     }
 #endif
     if (!table || !table[11] || table[11] == reinterpret_cast<void*>(&intercept)) return false;
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    if (native) {
+        const auto adapterPath = native->directory + L"amdxc64.dll";
+        auto adapter = LoadLibraryExW(adapterPath.c_str(), nullptr,
+                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!adapter) return false;
+        auto enable = reinterpret_cast<BOOL(WINAPI*)()>(GetProcAddress(adapter, "WfCubeEnableTranslatedFp8"));
+        DWORD previous = 0;
+        auto next = table[11];
+        if (!enable || GetModuleHandleW(L"amdxc64.dll") != adapter || !pinModule(adapter) ||
+            !pinModule(native->owner) || !pinModule(provider) ||
+            !VirtualProtect(table + 11, sizeof(void*), PAGE_READWRITE, &previous)) {
+            FreeLibrary(adapter);
+            return false;
+        }
+        // The trampoline remains callable from other threads while the slot
+        // is installed. Until readiness is published it only forwards.
+        nativeProvider.store(provider, std::memory_order_release);
+        original.store(reinterpret_cast<CreateCompute>(next), std::memory_order_release);
+        auto slot = reinterpret_cast<void* volatile*>(table + 11);
+        const auto hook = reinterpret_cast<void*>(&intercept);
+        const bool installed = InterlockedCompareExchangePointer(slot, hook, next) == next;
+        const bool ready = installed && enable();
+        if (!ready && installed) InterlockedCompareExchangePointer(slot, next, hook);
+        if (ready) {
+            hookedTable = table;
+            nativeReady.store(true, std::memory_order_release);
+            std::fprintf(stderr, "FG402_NATIVE_TRANSLATION ready=1 entries=%u\n", shaderCount);
+        }
+        DWORD ignored = 0;
+        VirtualProtect(table + 11, sizeof(void*), previous, &ignored);
+        FreeLibrary(adapter);
+        return ready;
+    }
+#endif
     DWORD previous = 0;
     if (!VirtualProtect(table + 11, sizeof(void*), PAGE_READWRITE, &previous)) return false;
     auto next = reinterpret_cast<CreateCompute>(table[11]);

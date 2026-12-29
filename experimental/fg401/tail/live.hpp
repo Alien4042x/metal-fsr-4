@@ -58,13 +58,14 @@ struct TailTrial {
         if (rc) fprintf(stderr,"TAIL_CALL op=%u status=%ld\n",op,rc);
         need(!rc && args.completed==1,"native tail call");
     }
-    void loadNative() {
+    void loadNative(const wchar_t* library = nullptr) {
         auto nt=GetModuleHandleW(L"ntdll.dll");
         query=reinterpret_cast<Query>(GetProcAddress(nt,"NtQueryVirtualMemory"));
         call=wineUnixDispatch(nt);
         wchar_t path[4096]{};
-        auto n=GetEnvironmentVariableW(L"WF_FG401_TAIL_LIB",path,4096);
+        const auto n=library ? wcslen(library) : GetEnvironmentVariableW(L"WF_FG401_TAIL_LIB",path,4096);
         need(query && call && n && n<4096,"tail path and Wine dispatch");
+        if(library) memcpy(path,library,(n+1)*sizeof(wchar_t));
         UNICODE_STRING name{USHORT(n*2),USHORT(n*2+2),path};
         auto status=query(GetCurrentProcess(),&name,1002,handles,sizeof(handles),nullptr);
         need(!status && handles[0] && handles[1],"tail native library");

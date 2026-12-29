@@ -73,6 +73,7 @@ def build_libraries(temporary, metal, dxil):
     subprocess.run(["xcrun", "clang++", "-fobjc-arc", "-std=c++17", "-O3",
                     "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-dynamiclib",
                     "-framework", "Foundation", "-framework", "Metal",
+                    "-install_name", "@rpath/" + NATIVE,
                     "-DTAIL_GAME_CACHE", "-DTAIL_CUBE_PINNED", "-DWF_FG402_CUBE",
                     "-DWF_FG402_PREPARE_NEXT", "-DWF_FG_PACKED_ASSETS",
                     ROOT / "experimental/fg401/tail/metal.mm", "-o", native,
@@ -98,17 +99,23 @@ def package(original, destination):
             dir=destination.parent, prefix=".fg-pack-") as name:
         temporary = Path(name)
         metal, dxil = load_assets(archive)
-        readme = archive.read("README.md").decode()
-        readme = "\n".join(line for line in readme.split("\n")
-                           if not line.startswith("| `METAL_FG401_ASSET_ROOT`"))
-        readme = readme.replace(r"FG\tail\game.dylib", r"FG\metal-fg.dylib")
-        readme = readme.split("The first run compiles the Metal cache.")[0] + (
-            "The first run compiles pipelines from the embedded Metal shaders. "
-            "The default writable cache is under `~/Library/Caches/Metal FSR 4/fg-4.0.2`.\n"
-            "Set `METAL_FG_CACHE_DIR` to an absolute macOS path to select another cache directory.\n"
-        )
-        require("metal-fg.dylib" in readme and r"tail\game.dylib" not in readme,
-                "Could not update the package's native library path")
+        # Loose packages predate automatic routing and include an older Wine patch.
+        readme = """# AMD Frame Generation 4.0.2
+
+Use the matching Metal FSR 4 adapters and a patched Wine build with D3DMetal.
+Install the entire `fg-4.0.2/` directory under the runtime's `lib/wine/`.
+Keep the provider in this directory separate from the Wine adapter with the
+same name. The shaders are embedded in `metal-fg.dylib`.
+
+Set `Enabled_Metal_FG=1` to request AMD FG 4.0.2 on supported configurations.
+For games with their own AMD FG option, also enable it in the game.
+Games that dispatch interpolation without a generation callback keep their own FG.
+The dedicated DXGI profile is required for games that never request AMD FG.
+Set `Enabled_Metal_FSR4=1` separately to request FSR 4.1.2 upscaling.
+Setting either switch to `0` preserves the game's choice for that feature.
+
+[Setup and Wine prerequisites](https://github.com/Alien4042x/metal-fsr-4/blob/main/docs/build.md#amd-frame-generation-add-on)
+"""
         native, proxy = build_libraries(temporary, metal, dxil)
         assets = {FG + file.name: file.read_bytes() for file in (native, proxy)}
         assets.update({FG + file: archive.read(FG + file) for file in PE_FILES})
@@ -117,7 +124,7 @@ def package(original, destination):
                      files={key: digest(data) for key, data in sorted(assets.items())})
         draft = temporary / "package.zip"
         with ZipFile(draft, "w", compression=ZIP_DEFLATED) as result:
-            for entry in ("LICENSE", "wine/process-dxgi-proxy.patch",
+            for entry in ("LICENSE",
                           *(entry for entry in archive.namelist() if entry.startswith("licenses/"))):
                 result.writestr(entry, archive.read(entry))
             result.writestr("README.md", readme)

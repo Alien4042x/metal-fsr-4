@@ -3,16 +3,14 @@
 namespace wfGame401 {
 inline bool asyncSelected(){
     static const bool result=[]{
-        wchar_t exe[4096]{},option[2]{};
-        auto n=GetModuleFileNameW(nullptr,exe,4096);
-        const auto* name=n&&n<4096?std::wcsrchr(exe,L'\\'):nullptr;
-        if(!name)return false;
-        const bool game=!_wcsicmp(name+1,L"KingdomCome.exe");
-        if(!game&&_wcsicmp(name+1,L"profile-cube.exe"))return false;
-        n=GetEnvironmentVariableW(L"METAL_FG401_ASYNC",option,2);
+        wchar_t option[2]{};
+        auto n=GetEnvironmentVariableW(L"METAL_FG401_ASYNC",option,2);
         const bool active=n==1&&option[0]==L'1';
-        if(n && (!active || !game))return active;
-        if(!game)return false;
+#ifdef WF_FG_PACKED_ASSETS
+        // Only the DXGI owner initializes the packaged worker.
+        return active;
+#else
+        if((n && !active) || GetEnvironmentVariableW(L"WF_CUBE_SCHEDULE",nullptr,0))return active;
         // Steam may still own the previous run's environment. A one-shot
         // launch can redirect just this child to a private run directory.
         wchar_t trace[4096]{};
@@ -28,7 +26,7 @@ inline bool asyncSelected(){
                    bool(attr&FILE_ATTRIBUTE_DIRECTORY)==folder;
         };
         if(active){
-            // Steam already has async FG enabled. Redirect only this KCD2
+            // Steam already has async FG enabled. Redirect only this test
             // process, and only while a private launch marker exists.
             const bool ui=valid(dir+L"ui-run",true)&&valid(dir+L"ui-run\\enable",false);
             dir+=ui?L"ui-run\\":L"pace-run\\";
@@ -49,6 +47,7 @@ inline bool asyncSelected(){
                SetEnvironmentVariableW(L"METAL_FG_PRESENT_LOG",(dir+L"cadence.csv").c_str())&&
                SetEnvironmentVariableW(L"WF_FG401_TAIL_LIB",(L"\\??\\"+dir+L"tail\\game.dylib").c_str())&&
                SetEnvironmentVariableW(L"METAL_FG401_ASYNC",L"1");
+#endif
     }();
     return result;
 }

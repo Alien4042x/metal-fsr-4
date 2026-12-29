@@ -25,6 +25,22 @@ struct DllNativeSplit {
  } cpuTimes;
 
  inline static DllNativeSplit* current=nullptr;
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+ // Game-owned FG records against a private list first. Attach the validated
+ // graph at the exact SDK dispatch point, retaining any earlier game work.
+ ID3D12GraphicsCommandList* privateHead=nullptr;
+ void attachValidated(ID3D12GraphicsCommandList* sdk){
+  need(current==this && !privateHead && !submitted && sdk && sdk!=head &&
+       *reinterpret_cast<void***>(sdk)==originalList && sdk->GetType()==head->GetType(),
+       "SDK list identity");
+  check(sdk->Close(),"SDK pre-generation close");
+  *reinterpret_cast<void***>(head)=originalList;
+  privateHead=head;
+  head=sdk;
+  head->AddRef();
+  *reinterpret_cast<void***>(head)=listTable.data();
+ }
+#endif
  ID3D12Device* device;ID3D12GraphicsCommandList* head;ID3D12CommandQueue* queue=nullptr;
  ID3D12CommandAllocator* allocator=nullptr;ID3D12GraphicsCommandList* tail=nullptr;ID3D12Fence* fence=nullptr;
  using TailSubmitted=void(WINAPI*)(ID3D12CommandQueue*,ID3D12GraphicsCommandList*,ID3D12GraphicsCommandList*);
@@ -210,6 +226,9 @@ struct DllNativeSplit {
   // Restore physical head interface before giving it to the translation backend.
   *reinterpret_cast<void***>(s.head)=s.originalList;
   auto original=queueOriginal;auto t0=CpuTimes::enabled()?CpuTimes::now():0;original(q,index+1,lists);
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+  if(s.privateHead){ID3D12CommandList* prefix[]={s.privateHead};original(q,1,prefix);}
+#endif
   auto t1=t0?CpuTimes::now():0;
   check(q->Signal(s.fence,1),"bridge upstream signal");
   HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);need(event!=nullptr,"bridge event");
@@ -377,6 +396,9 @@ struct DllNativeSplit {
    if(!abandoned)hudDump.abandonSubmittedCopy();
   }
   if(current==this){*reinterpret_cast<void***>(head)=originalList;current=nullptr;}
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+  if(privateHead)privateHead->Release();
+#endif
   if(queue)queue->Release();
   fence->Release();tail->Release();allocator->Release();head->Release();
  }

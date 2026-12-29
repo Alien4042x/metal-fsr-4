@@ -1,19 +1,69 @@
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 --- a/dlls/ntdll/loader.c
 +++ b/dlls/ntdll/loader.c
-@@ -3395,6 +3395,8 @@
+@@ -1527,6 +1527,17 @@
  }
- 
+
+
++#ifdef __arm64ec__
++/* The loader lock serializes fixups, including nested imports. */
++static struct fg_import_scope
++{
++    const struct fg_import_scope *parent;
++    WINE_MODREF *module;
++    const IMAGE_IMPORT_DESCRIPTOR *imports;
++    int count;
++} const *fg_imports;
++#endif
++
+ /****************************************************************
+  *       fixup_imports
+  *
+@@ -1543,6 +1554,10 @@
+     NTSTATUS status;
+     ULONG_PTR cookie;
+
++#ifdef __arm64ec__
++    struct fg_import_scope scope;
++#endif
++
+     if (!(wm->ldr.Flags & LDR_DONT_RESOLVE_REFS)) return STATUS_SUCCESS;  /* already done */
+     wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
+
+@@ -1564,6 +1579,10 @@
+      * added to the modref list of the process.
+      */
+     status = STATUS_SUCCESS;
++#ifdef __arm64ec__
++    scope = (struct fg_import_scope){ fg_imports, wm, imports, nb_imports };
++    fg_imports = &scope;
++#endif
+     for (i = 0; i < nb_imports; i++)
+     {
+         dep_after = wm->ldr.DdagNode->Dependencies.Tail;
+@@ -1572,6 +1591,9 @@
+         else if (imp && imp->ldr.DdagNode != node_ntdll && imp->ldr.DdagNode != node_kernel32)
+             add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, dep_after );
+     }
++#ifdef __arm64ec__
++    fg_imports = scope.parent;
++#endif
+     if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
+     return status;
+ }
+@@ -3395,6 +3417,8 @@
+ }
+
  #ifdef __arm64ec__
-+#include "process_dxgi_proxy.h"
++#include "amdfsr4_proxy.h"
 +
  static const WCHAR dxgi_system_path[] = L"\\??\\C:\\windows\\system32\\dxgi.dll";
- 
+
  /* The Windows overlay loads into the rendering process, whose executable
-@@ -3547,6 +3549,10 @@
+@@ -3547,6 +3571,10 @@
      /* Win 7/2008R2 and up seem to re-enable WoW64 FS redirection when loading libraries */
      RtlWow64EnableFsRedirectionEx( 0, &wow64_old_value );
- 
+
 +#ifdef __arm64ec__
 +    if (!wcsicmp( libname, L"dxgi.dll" ) &&
 +        !(status = open_process_dxgi_proxy( nt_name, pwm, mapping, image_info, id ))) goto done;
@@ -21,14 +71,122 @@ diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
  #if defined(__arm64ec__) || defined(__i386__)
      if (!contains_path( libname ) &&
          (status = open_graphics_runtime_alias( libname, nt_name, pwm, mapping,
-diff --git a/dlls/ntdll/process_dxgi_proxy.h b/dlls/ntdll/process_dxgi_proxy.h
+diff --git a/dlls/ntdll/amdfsr4_proxy.h b/dlls/ntdll/amdfsr4_proxy.h
 new file mode 100644
 --- /dev/null
-+++ b/dlls/ntdll/process_dxgi_proxy.h
-@@ -0,0 +1,41 @@
++++ b/dlls/ntdll/amdfsr4_proxy.h
+@@ -0,0 +1,153 @@
 +/* WineForge-Internal: arm64/process-dxgi-proxy.
-+ * Opt in for one executable's bare DXGI imports. Explicit paths continue to
-+ * resolve through the normal loader so a proxy can open the original backend. */
++ * Opt in to the installed FG package for bare DXGI imports. Explicit
++ * compatibility overrides and absolute backend paths keep their old route. */
++
++/* Inspect only the active import chain. A renderer may live in a DLL
++ * and its D3D12 dependency can request DXGI before the renderer does.
++ * A separate FG or swapchain import leaves presentation with the game. */
++static BOOL fg_renderer_imports( const struct fg_import_scope *scope )
++{
++    BOOL renderer = FALSE;
++
++    for (; scope; scope = scope->parent)
++    {
++        BOOL dxgi = FALSE, d3d12 = FALSE, fsr = FALSE;
++        const WINE_MODREF *wm = scope->module;
++        int i;
++
++        if (wm->system || (wm->ldr.Flags & LDR_WINE_INTERNAL)) continue;
++        for (i = 0; i < scope->count; i++)
++        {
++            DWORD rva = scope->imports[i].Name;
++            const char *name;
++
++            if (!rva || rva >= wm->ldr.SizeOfImage) return FALSE;
++            name = get_rva( wm->ldr.DllBase, rva );
++            if (!memchr( name, 0, min( wm->ldr.SizeOfImage - rva, 256 ))) continue;
++            if (!_stricmp( name, "amd_fidelityfx_framegeneration_dx12.dll" ) ||
++                !_stricmp( name, "amd_fidelityfx_framegeneration_swapchain_dx12.dll" )) return FALSE;
++            if (!_stricmp( name, "dxgi.dll" )) dxgi = TRUE;
++            else if (!_stricmp( name, "d3d12.dll" )) d3d12 = TRUE;
++            else if (!_stricmp( name, "amd_fidelityfx_loader_dx12.dll" ) ||
++                     !_stricmp( name, "amd_fidelityfx_upscaler_dx12.dll" )) fsr = TRUE;
++        }
++        if (dxgi && d3d12 && fsr) renderer = TRUE;
++    }
++    return renderer;
++}
++
++static BOOL fg_dxgi_runtime_ready(void)
++{
++    struct resolve_graphics_runtime_module_params params = { .name = L"dxgi.dll",
++                                                               .machine = IMAGE_FILE_MACHINE_ARM64EC };
++    static const WCHAR backend[] = L"GRAPHICS_BACKEND";
++    static const WCHAR active[] = L"ACTIVE_GRAPHICS_BACKEND";
++    WCHAR value[16];
++    SIZE_T length;
++    NTSTATUS status;
++
++    status = RtlQueryEnvironmentVariable( NULL, backend, ARRAY_SIZE(backend) - 1,
++                                          value, ARRAY_SIZE(value), &length );
++    if (status == STATUS_VARIABLE_NOT_FOUND || (!status && !length))
++        status = RtlQueryEnvironmentVariable( NULL, active, ARRAY_SIZE(active) - 1,
++                                              value, ARRAY_SIZE(value), &length );
++    /* The packaged proxy matches D3DMetal's DXGI export table. */
++    if (status || length != 8 || wcsncmp( value, L"d3dmetal", length )) return FALSE;
++    if (WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &params ) != STATUS_BUFFER_TOO_SMALL ||
++        params.wfdx) return FALSE;
++    params.name = L"d3d12.dll";
++    return WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &params ) == STATUS_BUFFER_TOO_SMALL &&
++           !params.wfdx;
++}
++
++static NTSTATUS open_automatic_dxgi_proxy( UNICODE_STRING *nt_name, WINE_MODREF **pwm,
++                                          HANDLE *mapping, SECTION_IMAGE_INFORMATION *info,
++                                          struct file_id *id )
++{
++    static const WCHAR enabled[] = L"Enabled_Metal_FG";
++    static const WCHAR package[] = L"\\fg-4.0.2\\";
++    static const WCHAR * const companions[] =
++    {
++        L"amdxc64.dll", L"metal-fg.dylib", L"amd_fidelityfx_framegeneration_dx12.dll"
++    };
++    OBJECT_ATTRIBUTES attr;
++    FILE_BASIC_INFORMATION file;
++    WCHAR value[2];
++    SIZE_T length;
++    USHORT directory_length;
++    unsigned int i;
++
++    if (is_prefix_bootstrap ||
++        RtlQueryEnvironmentVariable( NULL, enabled, ARRAY_SIZE(enabled) - 1,
++                                     value, ARRAY_SIZE(value), &length ) ||
++        length != 1 || value[0] != '1' || !fg_renderer_imports( fg_imports ) || !fg_dxgi_runtime_ready())
++        return STATUS_DLL_NOT_FOUND;
++
++    /* Wine inserts its own runtime ahead of additional WINEDLLPATH entries. */
++    if (get_env_var( L"WINEDLLDIR0", ARRAY_SIZE(package) + ARRAY_SIZE(L"amd_fidelityfx_framegeneration_dx12.dll"),
++                     nt_name )) return STATUS_DLL_NOT_FOUND;
++    if (!nt_name->Length || RtlAppendUnicodeToString( nt_name, package )) goto missing;
++    directory_length = nt_name->Length;
++    for (i = 0; i < ARRAY_SIZE(companions); i++)
++    {
++        nt_name->Length = directory_length;
++        if (RtlAppendUnicodeToString( nt_name, companions[i] )) goto missing;
++        InitializeObjectAttributes( &attr, nt_name, OBJ_CASE_INSENSITIVE, NULL, NULL );
++        if (NtQueryAttributesFile( &attr, &file ) || (file.FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
++            goto missing;
++    }
++    nt_name->Length = directory_length;
++    if (!RtlAppendUnicodeToString( nt_name, L"dxgi.dll" ) &&
++        !open_dll_file( nt_name, pwm, mapping, info, id ))
++    {
++        TRACE( "automatic DXGI proxy %s\n", debugstr_us(nt_name) );
++        return STATUS_SUCCESS;
++    }
++missing:
++    RtlFreeUnicodeString( nt_name );
++    nt_name->Buffer = NULL;
++    return STATUS_DLL_NOT_FOUND;
++}
++
 +static NTSTATUS open_process_dxgi_proxy( UNICODE_STRING *nt_name, WINE_MODREF **pwm,
 +                                        HANDLE *mapping, SECTION_IMAGE_INFORMATION *info,
 +                                        struct file_id *id )
@@ -42,10 +200,14 @@ new file mode 100644
 +    SIZE_T length;
 +    NTSTATUS status;
 +
-+    if (!basename || !*++basename) return STATUS_DLL_NOT_FOUND;
 +    status = RtlQueryEnvironmentVariable( NULL, proxy_exe, ARRAY_SIZE(proxy_exe) - 1,
 +                                          exe, ARRAY_SIZE(exe), &length );
-+    if (status || length != wcslen( basename ) || wcsnicmp( basename, exe, length ))
++    if (status == STATUS_VARIABLE_NOT_FOUND &&
++        RtlQueryEnvironmentVariable( NULL, proxy_dll, ARRAY_SIZE(proxy_dll) - 1,
++                                     dll, ARRAY_SIZE(dll), &length ) == STATUS_VARIABLE_NOT_FOUND)
++        return open_automatic_dxgi_proxy( nt_name, pwm, mapping, info, id );
++    if (status || !basename || !*++basename || length != wcslen( basename ) ||
++        wcsnicmp( basename, exe, length ))
 +        return STATUS_DLL_NOT_FOUND;
 +
 +    status = RtlQueryEnvironmentVariable( NULL, proxy_dll, ARRAY_SIZE(proxy_dll) - 1,

@@ -37,13 +37,26 @@ def build_loader(work,stamps=False,sdk240=None,*,packed_input=False,winebuild=No
                     *(['-DWF_FSR412_TRANSFER_STAMPS'] if stamps else []),
                     '-static-libstdc++','-static-libgcc','-I','src/runtime','-I','src/bridge',
                     'src/runtime/fsr4_ffx_provider.cpp','src/bridge/context_native_dll.cpp',
-                    'src/runtime/fsr4_full_metal_dll.cpp','-o',loader,'-ld3d12','-ldxgi','-ldxguid'],
+                    'src/runtime/fsr4_full_metal_dll.cpp','-o',loader,'-ld3d12','-ldxgi','-ldxguid','-lbcrypt'],
                    cwd=ROOT,check=True)
     subprocess.run([winebuild,'--builtin',loader],check=True)
     data=loader.read_bytes()
     need(b'4.1.2 Lite WineForge experimental' in data and b'4.0.2 WineForge experimental' not in data
          and b'FSR provider/native model mismatch' in data,'wrong loader version')
     return loader
+
+
+def build_fg_forwarder(work, winebuild):
+    forwarder=work/'amd_fidelityfx_framegeneration_dx12.dll'
+    cxx=os.environ.get('MINGW_CXX',str(Path.home()/'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
+    if winebuild is None:
+        cfg=json.loads((ROOT/'.local/fg401/inputs.json').read_text())
+        winebuild=Path(cfg['runtime'])/'bin/winebuild'
+    subprocess.run([cxx,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-shared',
+                    '-static','-static-libstdc++','-static-libgcc','src/runtime/fsr_fg_forwarder.cpp',
+                    '-o',forwarder,'-ld3d12','-ldxgi','-ldxguid','-lbcrypt'],cwd=ROOT,check=True)
+    subprocess.run([winebuild,'--builtin',forwarder],check=True)
+    return forwarder
 
 
 def embedded_assets(matrix, graph, rcas):
@@ -84,6 +97,7 @@ def compile_native(binary, graph, src, *, kcd, stamps=False, inline_depth=False,
             payload=Path(name)/'fsr-assets.plist'
             payload.write_bytes(embedded_assets(embed_matrix,graph,src))
             subprocess.run([*command,'-DWF_FSR412_EMBEDDED_ASSETS',
+                            '-install_name','@rpath/metal-fsr4.dylib',
                             '-Xlinker','-sectcreate','-Xlinker','__DATA_CONST',
                             '-Xlinker','__fsr_assets','-Xlinker',payload],check=True)
 
@@ -121,7 +135,9 @@ def build(out,kcd=False,stamps=False,sdk240=None,*,packed_input=False,assets=BAS
         if kcd:
             need((assets/'cube/rcas.metal').read_bytes()==src,'RCAS drift')
             loader=build_loader(work,stamps,sdk240,packed_input=packed_input,winebuild=winebuild)
+            forwarder=build_fg_forwarder(work,winebuild)
             loader.replace(out/loader.name)
+            forwarder.replace(out/forwarder.name)
         else:
             (out/'rcas.metal').write_bytes(src)
         binary.replace(out/'native.dylib')

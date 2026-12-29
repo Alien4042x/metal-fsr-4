@@ -31,3 +31,5 @@ __pycache__/
 *.md
 !/README.md
 !/docs/build.md
+
+!/docs/install.md

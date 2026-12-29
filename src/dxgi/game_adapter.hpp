@@ -24,7 +24,17 @@
 namespace wfGameFg {
 thread_local bool insideSdk=false;
 struct SdkScope {bool previous=insideSdk;SdkScope(){insideSdk=true;}~SdkScope(){insideSdk=previous;}};
+// The game can request its own AMD swapchain after creating the factory.
+// Once it does, never start a second generator on the same presentation path.
+inline std::atomic<bool> gameOwnsGeneration{false};
+#ifdef WF_FG_PACKED_ASSETS
+inline std::atomic<bool> automaticProfileAvailable{false};
+#endif
 static bool requested(){
+ if(gameOwnsGeneration.load())return false;
+#ifdef WF_FG_PACKED_ASSETS
+ if(!automaticProfileAvailable)return false;
+#endif
  wchar_t value[2]{};
  return GetEnvironmentVariableW(L"Enabled_Metal_FG",value,2)==1&&value[0]==L'1'&&wfFgQueueMode::amdSelected(true);
 }
@@ -58,14 +68,11 @@ public:
  std::atomic<unsigned> metalFxCallbacks{0};
  bool metalFxGame=false,metalFxUnsupported=false;
  static bool metalFxRequested(bool& game){
-  wchar_t path[MAX_PATH]{},image[MAX_PATH]{};
+  wchar_t path[MAX_PATH]{};
   const DWORD n=GetEnvironmentVariableW(L"WF_METALFX_LIVE_LIB",path,MAX_PATH);
   if(!n)return false;
-  const auto exe=GetModuleFileNameW(nullptr,image,MAX_PATH);
-  const auto name=wcsrchr(image,L'\\');
-  FrameGenerationBridge::need(n<MAX_PATH&&exe&&exe<MAX_PATH&&name,"MetalFX session identity");
-  game=!_wcsicmp(name+1,L"KingdomCome.exe");
-  FrameGenerationBridge::need(game||!_wcsicmp(name+1,L"profile-cube.exe"),"unsupported MetalFX test executable");
+  FrameGenerationBridge::need(n<MAX_PATH,"MetalFX test library path");
+  game=!GetEnvironmentVariableW(L"WF_CUBE_SCHEDULE",nullptr,0);
   return true;
  }
  static ffxReturnCode_t generateMetalFx(ffxDispatchDescFrameGeneration* params,void* user){
@@ -411,7 +418,7 @@ public:
   return count!=0;
  }
  ULONG STDMETHODCALLTYPE Release() override {ULONG count=--refs;if(!count){{std::lock_guard<std::mutex> l(registryMutex);swaps.erase(std::remove(swaps.begin(),swaps.end(),this),swaps.end());if(swaps.empty())restoreRtvHooks();}delete this;}return count;}
- bool feed(const ffxDispatchDescUpscale& in,UINT flags){
+ bool feed(const ffxDispatchDescUpscale& in,UINT flags,bool gameUpscale){
   auto begin=FrameGenerationBridge::Timing::enabled()?FrameGenerationBridge::Timing::now():0;
   std::lock_guard<std::recursive_mutex> l(mutex);SdkScope scope;
   FrameGenerationBridge::TimingScope timing(feedTiming,fg,"game_feed",begin);
@@ -528,7 +535,8 @@ public:
     for(const auto& binding:backbufferRtvs)if(binding.resource==backbuffer.Get()&&count<std::size(handles))
      handles[count++]=binding.handle;
    wfHudTrace::handoff(this,queue,in.commandList,backbuffer.Get(),desc.Width,desc.Height,handles,count,
-                       static_cast<ID3D12Resource*>(in.depth.resource),static_cast<ID3D12Resource*>(in.motionVectors.resource));
+                       static_cast<ID3D12Resource*>(in.depth.resource),static_cast<ID3D12Resource*>(in.motionVectors.resource),
+                       gameUpscale);
   }
   return true;
  }
@@ -975,17 +983,23 @@ extern "C" __declspec(dllexport) BOOL WINAPI WfFgBindQueueObserver(ID3D12Command
  try{return wfFgQueue::bindUpscale(queue,observer,downstream)?TRUE:FALSE;}
  catch(const std::exception& e){fprintf(stderr,"FG_QUEUE_OBSERVER bind_error=%s\n",e.what());return FALSE;}
 }
-extern "C" __declspec(dllexport) unsigned WINAPI WfFgPrepareUpscale(const ffxDispatchDescUpscale* input,UINT createFlags){
+static unsigned prepareUpscale(const ffxDispatchDescUpscale* input,UINT createFlags,bool gameUpscale){
  if(!input)return 0;
  try {ID3D12Device* device=nullptr;auto list=static_cast<ID3D12GraphicsCommandList*>(input->commandList);if(!list||FAILED(list->GetDevice(IID_PPV_ARGS(&device))))return 0;
   std::lock_guard<std::mutex> lock(wfGameFg::registryMutex);wfGameFg::Swap* selected=nullptr;unsigned matches=0;
   for(auto swap:wfGameFg::swaps){std::lock_guard<std::recursive_mutex> l(swap->mutex);if(swap->device==device&&(!input->upscaleSize.width||input->upscaleSize.width==swap->desc.Width)&&(!input->upscaleSize.height||input->upscaleSize.height==swap->desc.Height)){selected=swap;++matches;}}
-  device->Release();if(matches!=1)return 0;return selected->feed(*input,createFlags)?1:0;
+  device->Release();if(matches!=1)return 0;return selected->feed(*input,createFlags,gameUpscale)?1:0;
  }catch(const std::exception& e){
 #ifdef WF_FG401_GAME
   if(wfGame401::requested())wfGame401::log("ERROR feed=%s",e.what());
 #endif
   fprintf(stderr,"FG_GAME_FATAL prepare=%s\n",e.what());return 2;}
+}
+extern "C" __declspec(dllexport) unsigned WINAPI WfFgPrepareUpscale(const ffxDispatchDescUpscale* input,UINT createFlags){
+ return prepareUpscale(input,createFlags,false);
+}
+extern "C" __declspec(dllexport) unsigned WINAPI WfFgPrepareOriginalUpscale(const ffxDispatchDescUpscale* input,UINT createFlags){
+ return prepareUpscale(input,createFlags,true);
 }
 extern "C" __declspec(dllexport) unsigned WINAPI WfFgProbeDrain(){
  try{std::lock_guard<std::mutex> lock(wfGameFg::registryMutex);unsigned total=0;for(auto s:wfGameFg::swaps){std::lock_guard<std::recursive_mutex> l(s->mutex);s->fg.drain();

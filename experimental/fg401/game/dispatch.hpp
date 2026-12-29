@@ -26,7 +26,7 @@ inline bool worldCamera(){
     static const bool enabled=[]{
         char mode[32]{};
         return GetEnvironmentVariableA("METAL_FG401_CAMERA",mode,sizeof(mode))==4 &&
-               std::strcmp(mode,"kcd2")==0;
+               (!std::strcmp(mode,"auto") || !std::strcmp(mode,"kcd2"));
     }();
     return enabled;
 }
@@ -573,6 +573,6 @@ inline void prepare(FrameGenerationBridge& fg,ffxDispatchDescFrameGenerationPrep
             r.clean=static_cast<ID3D12Resource*>(clean.resource);
     }
     if(enabled&&(fg.frames<5||fg.frames%120==0))
-        log("PREPARE id=%u camera=%s hudless=1 shaders=%u",fg.frames-1,worldCamera()?"kcd2":"static-test",metalFgShaderCache::replaced.load());
+        log("PREPARE id=%u camera=%s hudless=1 shaders=%u",fg.frames-1,worldCamera()?"live":"static-test",metalFgShaderCache::replaced.load());
 }
 }

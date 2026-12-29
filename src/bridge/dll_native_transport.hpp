@@ -11,6 +11,8 @@ static void need(bool v,const char* message){if(!v)throw std::runtime_error(mess
 #include "../../experimental/fsr412/transfer_stamps.hpp"
 #endif
 #include "fg_queue_mode.hpp"
+#include "fg_package.hpp"
+#include "../runtime/fsr_switches.hpp"
 #include "fsr4_ffx_status.hpp"
 #if defined(FSR4_PROVIDER_INLINE_HELPER)
 // WineForge-Internal: fsr4/provider-owned-native-helper-v1.
@@ -78,8 +80,16 @@ class DllNativeTransport {
   ID3D12CommandQueue* probe=nullptr;D3D12_COMMAND_QUEUE_DESC desc{};check(d->CreateCommandQueue(&desc,IID_PPV_ARGS(&probe)),"queue rendezvous");
   auto release=[](ID3D12CommandQueue* queue){queue->Release();};
   std::unique_ptr<ID3D12CommandQueue,decltype(release)> probeOwner(probe,release);
-  if(sharedQueueObserver||wfFgQueueMode::amdBoundaryRequested()){
-   auto dxgi=GetModuleHandleW(L"dxgi.dll");
+  // Both AMD effects can be active with a game-owned swapchain. Install a
+  // single queue observer even if the upscaler initializes before the FG DLL.
+  static const auto nativeHelper=[]()->HMODULE {
+   if(!fsrSwitches::nativeFrameGeneration())return nullptr;
+   auto module=wfFgPackage::helper(wfFgPackage::directory());
+   if(module&&!GetProcAddress(module,"WfFgBeginNativeGraph")){FreeLibrary(module);return nullptr;}
+   return module;
+  }();
+  if(nativeHelper||sharedQueueObserver||wfFgQueueMode::amdBoundaryRequested()){
+   auto dxgi=nativeHelper?nativeHelper:GetModuleHandleW(L"dxgi.dll");
    using Bind=BOOL(WINAPI*)(ID3D12CommandQueue*,DllNativeSplit::Execute,DllNativeSplit::Execute*);
    auto bind=dxgi?reinterpret_cast<Bind>(GetProcAddress(dxgi,wfFgQueueMode::bindName)):nullptr;
    need(bind!=nullptr,"matching DXGI queue observer required");
@@ -96,7 +106,7 @@ class DllNativeTransport {
  bool initialize(){
   if(initialized)return true;
   if(owner&&owner!=this)return false;
-  wchar_t path[2048];DWORD length=GetEnvironmentVariableW(L"METAL_FSR4_LIBRARY",path,2048);need(length&&length<2048,"explicit native path required");
+  const auto path=wfFgPackage::upscalerLibrary();need(!path.empty(),"Metal FSR library path required");
 #if defined(FSR4_PROVIDER_INLINE_HELPER)
   call=&LabFullFrame;
 #else
@@ -110,7 +120,7 @@ class DllNativeTransport {
 #ifdef WF_FSR412_LITE
   args.params.reserved=wfMapRequest;
 #endif
-  int rc=call(path,&args);need(rc==0&&args.completed,"native context init");
+  int rc=call(path.c_str(),&args);need(rc==0&&args.completed,"native context init");
 #ifdef WF_FSR412_LITE
   persistent=args.params.reserved==wfMapAccepted;
   if(persistent)puts("TRANSFER_MAP lifetime=context");

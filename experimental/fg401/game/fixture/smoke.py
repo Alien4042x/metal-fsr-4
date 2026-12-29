@@ -207,7 +207,8 @@ def verify(run, kcd=False, quality=False, *, fg316=False):
         need(camera in ('static-test','kcd2'), 'unrecognized camera mode')
         if camera=='kcd2':
             need('camera=static-test' not in trace and 'CAMERA_PAYLOAD id=0 ' in trace
-                 and 'PREPARE id=0 camera=kcd2 hudless=1' in trace and 'CAMERA_MISS ' not in trace,
+                 and any(f'PREPARE id=0 camera={source} hudless=1' in trace for source in ('kcd2', 'live'))
+                 and 'CAMERA_MISS ' not in trace,
                  'current frame camera did not reach FG')
         need(ML_VERSION in ('4.0.1','4.0.2'), 'unrecognized provider target')
         expected_id='f600000001000002' if ML_VERSION=='4.0.2' else 'f600000081000001'

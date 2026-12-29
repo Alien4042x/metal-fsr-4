@@ -150,6 +150,8 @@ static void clearRecording(List* list, bool newRecording) {
 #endif
     if (!observing()) return;
     std::lock_guard<std::mutex> lock(mutex);
+    if (newRecording && !afterHead && list == fsrHead && list == fsrTail)
+        edgeAttempted = true; // Reset discarded the observed original dispatch.
     if (log || edgeTarget) if (auto* entry = find(list)) {
         if (newRecording) *entry = Recording{list,++nextRecording};
         else {
@@ -379,18 +381,22 @@ static void install(ID3D12Device* device) {
 
 static void handoff(const void* owner, ID3D12CommandQueue* commandQueue, void* list, ID3D12Resource* target,
                     UINT w, UINT h, const SIZE_T* handles, size_t count,
-                    ID3D12Resource* depth, ID3D12Resource* motion) {
+                    ID3D12Resource* depth, ID3D12Resource* motion, bool gameUpscale) {
     std::lock_guard<std::mutex> lock(mutex);
     if (!installed.load(std::memory_order_relaxed) || (!runtimeEnabled && done) ||
         ((log || edgeTarget) && swap != owner)) return;
     swap = owner; queue = commandQueue; width = w; height = h;
     backbufferRtvs.fill(0);
     std::copy_n(handles,std::min(count,backbufferRtvs.size()),backbufferRtvs.begin());
+    // The game upscaler keeps recording on the same list. Only its explicit
+    // successful dispatch may enter this route. A missing split is not proof.
+    const bool single = gameUpscale && runtimeEnabled && list && !pendingContinuation.head;
     if ((runtimeEnabled || (log && edgePrefix[0])) && edgeSupported && !edgeAttempted &&
-        !fsrHead && target && count && pendingContinuation.head == list) {
-        if (runtimeEnabled && !log) recordings.fill({});
+        !fsrHead && target && count &&
+        (single || (!gameUpscale && pendingContinuation.head == list))) {
+        if (runtimeEnabled && (!log || single)) recordings.fill({});
         fsrHead = list;
-        fsrTail = pendingContinuation.tail;
+        fsrTail = single ? list : pendingContinuation.tail;
         edgeTarget = target;
         if (runtimeEnabled) {
             ++runtimeSerial;
@@ -459,6 +465,10 @@ static EdgePlan submit(ID3D12CommandQueue* submittedOn, UINT count, ID3D12Comman
             if (lists[i] != fsrHead) continue;
             const auto* tail = fsrTail ? find(fsrTail) : nullptr;
             afterHead = 1;
+            // A single, unsplit list includes its own tail. The queue lock
+            // serializes this submit through downstream execution, so the
+            // next HUD submission cannot be processed before that tail.
+            if (runtimeEnabled && fsrHead == fsrTail && count == 1) tailQueued = true;
 #ifdef WF_FG402_INLINE_EARLY
             // A split has one logical head. The continuation is submitted
             // by the upscaler inside downstream(), never as a second hook.

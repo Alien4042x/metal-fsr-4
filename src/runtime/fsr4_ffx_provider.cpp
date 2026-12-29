@@ -11,13 +11,17 @@
 #include "fsr4_d3d12_context.hpp"
 #include "fsr4_ffx_status.hpp"
 #include "fsr_adapter_trace.hpp"
+#include "fsr_native_fg_upgrade.hpp"
+#include "fsr_switches.hpp"
+#include "fsr_original.hpp"
 
 namespace {
 constexpr auto& versionName=wfFsr4VersionName;
 struct Original {
     HMODULE module=nullptr;
     PfnFfxCreateContext create=nullptr;PfnFfxDestroyContext destroy=nullptr;PfnFfxConfigure configure=nullptr;PfnFfxQuery query=nullptr;PfnFfxDispatch dispatch=nullptr;
-    std::wstring directory;bool enabled=false,upgrade31=false,ready=false,traceEnabled=false;
+    std::wstring directory;bool enabled=false,upgrade31=false,ready=false,traceEnabled=false,adapterFg=false;
+    std::unique_ptr<FsrNativeFgUpgrade> nativeFg;
 };
 Original original;
 std::once_flag initialized;
@@ -32,26 +36,6 @@ struct State {
 std::mutex contextsMutex;
 std::unordered_map<ffxContext,std::shared_ptr<State>> contexts;
 bool environment(const wchar_t* key) {wchar_t value[8]{};return GetEnvironmentVariableW(key,value,8)==1&&value[0]==L'1';}
-std::wstring mappedOriginal(const wchar_t* modulePath) {
-    constexpr wchar_t key[]=L"METAL_FSR4_ORIGINAL_LOADER_MAP";
-    const DWORD size=GetEnvironmentVariableW(key,nullptr,0);
-    if(!size||size>32767)return {};
-    std::wstring entries(size,L'\0');
-    const DWORD length=GetEnvironmentVariableW(key,entries.data(),size);
-    if(!length||length>=size)return {};
-    entries.resize(length);
-    for(size_t begin=0;begin<entries.size();){
-        const auto separator=entries.find(L'|',begin);
-        if(separator==std::wstring::npos)break;
-        const auto next=entries.find(L'|',separator+1);
-        if(CompareStringOrdinal(modulePath,-1,entries.data()+begin,
-                                static_cast<int>(separator-begin),TRUE)==CSTR_EQUAL)
-            return entries.substr(separator+1,next==std::wstring::npos?next:next-separator-1);
-        if(next==std::wstring::npos)break;
-        begin=next+1;
-    }
-    return {};
-}
 bool initialize() {
     std::call_once(initialized,[]{
         HMODULE self=nullptr;
@@ -59,7 +43,9 @@ bool initialize() {
         wchar_t path[32768];const DWORD n=GetModuleFileNameW(self,path,32768);if(!n||n==32768)return;
         original.directory.assign(path,n);const auto slash=original.directory.find_last_of(L"\\/");if(slash==std::wstring::npos)return;original.directory.resize(slash+1);
         // Native-FG trial: load its admission adapter before querying providers.
-        if(environment(L"METAL_FG401_EXECUTE")) {
+        const auto fgRoute=fsrSwitches::route();
+        original.adapterFg=fgRoute==fsrSwitches::FgRoute::adapter;
+        if(fgRoute!=fsrSwitches::FgRoute::original&&environment(L"METAL_FG401_EXECUTE")) {
             const auto adapter=original.directory+L"amdxc64.dll";
             if(!LoadLibraryExW(adapter.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
                 fprintf(stderr,"AMD401_ADAPTER_LOAD_FAILED error=%lu\n",GetLastError());return;
@@ -75,8 +61,13 @@ bool initialize() {
             originalPath[1]==L':'&&(originalPath[2]==L'\\'||originalPath[2]==L'/');
         const bool uncPath=originalLength>=3&&originalPath[0]==L'\\'&&originalPath[1]==L'\\';
         if(originalLength&&!drivePath&&!uncPath){fprintf(stderr,"FSR4_ORIGINAL_LOADER invalid=relative_path\n");return;}
-        std::wstring name=originalLength?std::wstring(originalPath,originalLength):mappedOriginal(path);
-        if(name.empty())name=original.directory+L"wf_original_fidelityfx_loader_dx12.dll";
+        std::wstring name=originalLength?std::wstring(originalPath,originalLength):fsrSwitches::mappedOriginal(L"METAL_FSR4_ORIGINAL_LOADER_MAP",path);
+        bool nested=false;
+        if(name.empty()) {
+            constexpr auto alias=L"wf_original_fidelityfx_loader_dx12.dll";
+            name=environment(L"HEDERA_FSR4_AUTOMATIC")?fsrOriginal::resolve(path,alias,nested):original.directory+alias;
+            if(name.empty()){fprintf(stderr,"FSR4_ORIGINAL_LOADER unavailable\n");return;}
+        }
         original.module=LoadLibraryExW(name.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if(!original.module||original.module==self)return;
         original.create=reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(original.module,"ffxCreateContext"));
@@ -88,10 +79,13 @@ bool initialize() {
         if(!original.ready)return;
         // Original version-name pointers must remain valid across context lifetimes.
         HMODULE pinned=nullptr;if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN,name.c_str(),&pinned)){original.ready=false;return;}
+        if(nested){original.adapterFg=false;return;}
         const auto ini=original.directory+L"wf-fsr4.ini";
-        original.enabled=environment(L"Enabled_Metal_FSR4")||GetPrivateProfileIntW(L"FSR4",L"Enable",0,ini.c_str())==1;
-        original.upgrade31=environment(L"METAL_FSR4_UPGRADE31")||GetPrivateProfileIntW(L"FSR4",L"UpgradeFSR31",0,ini.c_str())==1;
+        original.enabled=fsrSwitches::upscaler(ini.c_str());
+        original.upgrade31=original.enabled&&fsrSwitches::upgrade31(ini.c_str());
         original.traceEnabled=environment(L"METAL_FSR4_TRACE")||GetPrivateProfileIntW(L"FSR4",L"Trace",0,ini.c_str())==1;
+        if(fgRoute==fsrSwitches::FgRoute::native)original.nativeFg=std::make_unique<FsrNativeFgUpgrade>(
+            original.create,original.destroy,original.configure,original.query,original.dispatch);
         if(original.traceEnabled)traceInit(original.directory,true);
     });
     return original.ready;
@@ -111,14 +105,44 @@ std::shared_ptr<State> find(ffxContext* context) {
     std::lock_guard<std::mutex> lock(contextsMutex);auto it=contexts.find(*context);return it==contexts.end()?nullptr:it->second;
 }
 // Opt-in handoff to our process-local DXGI adapter; absent adapter is a no-op.
-void notifyFrameGeneration(const ffxDispatchDescUpscale& input,UINT flags){
-    if(!environment(L"Enabled_Metal_FG"))return;
+void notifyFrameGeneration(const ffxDispatchDescUpscale& input,UINT flags,bool gameUpscale=false){
+    if(!original.adapterFg||fsrSwitches::route()!=fsrSwitches::FgRoute::adapter)return;
     auto module=GetModuleHandleW(L"dxgi.dll");
     using Prepare=unsigned(WINAPI*)(const ffxDispatchDescUpscale*,UINT);
-    auto prepare=module?reinterpret_cast<Prepare>(GetProcAddress(module,"WfFgPrepareUpscale")):nullptr;
+    const auto name=gameUpscale?"WfFgPrepareOriginalUpscale":"WfFgPrepareUpscale";
+    auto prepare=module?reinterpret_cast<Prepare>(GetProcAddress(module,name)):nullptr;
     if(prepare){auto result=prepare(&input,flags);if(result==2)throw std::runtime_error("FG adapter prepare failed");}
 }
 void reason(State& state,const char* text) {std::snprintf(state.status.reason,sizeof(state.status.reason),"%s",text);}
+
+// The DXGI adapter needs depth/motion conventions even when the game keeps
+// its own upscaler. Observe that context without rewriting its descriptors.
+ffxReturnCode_t createOriginal(ffxContext* context,ffxCreateContextDescHeader* header,
+                               const ffxAllocationCallbacks* callbacks) {
+    // A combined loader can expose game-owned FG even without a separate
+    // import. Yield before its provider calls back into CreateSwapChain.
+    const auto effect=header->type & FFX_API_EFFECT_MASK;
+    if(effect==FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN && fsrSwitches::supportedBackend())
+        fsrSwitches::adapterState(true);
+    const auto rc=original.create(context,header,callbacks);
+    if(rc||!*context)return rc;
+    if(effect==FFX_API_EFFECT_ID_FRAMEGENERATION && fsrSwitches::supportedBackend())
+        fsrSwitches::adapterState(true);
+    try {
+        if(original.adapterFg&&header->type==FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE) {
+            auto state=std::make_shared<State>();
+            state->upscaleFlags=reinterpret_cast<const ffxCreateContextDescUpscale*>(header)->flags;
+            reason(*state,"game upscaler with DXGI frame generation");
+            std::lock_guard<std::mutex> lock(contextsMutex);
+            contexts.emplace(*context,state);
+        } else if(original.nativeFg) {
+            original.nativeFg->created(context,header,callbacks);
+        }
+    } catch(const std::bad_alloc&) {
+        // The game already owns a valid original context. FG is optional.
+    }
+    return rc;
+}
 }
 
 extern "C" FFX_API_ENTRY ffxReturnCode_t ffxCreateContext(ffxContext* context,ffxCreateContextDescHeader* header,const ffxAllocationCallbacks* callbacks) {
@@ -133,7 +157,8 @@ extern "C" FFX_API_ENTRY ffxReturnCode_t ffxCreateContext(ffxContext* context,ff
             unsigned n=0;for(auto p=header->pNext;p&&n<16;p=p->pNext,++n)
                 fprintf(stderr,"FSR4_ADMISSION extension[%u]=%llx\n",n,(unsigned long long)p->type);
         }
-        if(!original.enabled||header->type!=FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)return original.create(context,header,callbacks);
+        if((!original.enabled&&!original.adapterFg)||header->type!=FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+            return createOriginal(context,header,callbacks);
         ID3D12Device* device=nullptr;const ffxOverrideVersion* requested=nullptr;bool supportedChain=true;
         const ffxCreateContextDescUpscaleVersion* apiVersion=nullptr;
         unsigned depth=0;
@@ -142,13 +167,15 @@ extern "C" FFX_API_ENTRY ffxReturnCode_t ffxCreateContext(ffxContext* context,ff
             else if(p->type==FFX_API_DESC_TYPE_OVERRIDE_VERSION&&!requested)requested=reinterpret_cast<ffxOverrideVersion*>(p);
             else if(p->type==FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION&&!apiVersion)apiVersion=reinterpret_cast<ffxCreateContextDescUpscaleVersion*>(p);
             else supportedChain=false;}
+        // Never feed an unverified backend's command list to the DXGI adapter.
         if(!supportedChain||!device){if(original.traceEnabled)fprintf(stderr,"FSR4_ADMISSION bypass=descriptor_chain supported=%u device=%u\n",unsigned(supportedChain),unsigned(device!=nullptr));return original.create(context,header,callbacks);}
+        if(!original.enabled)return createOriginal(context,header,callbacks);
         const auto available=versions(device);uint64_t fallbackId=0;bool request31=false;
         for(const auto& v:available){if(!fallbackId||std::strncmp(v.name,"3.1.",4)==0)fallbackId=v.id;
             if(requested&&requested->versionId==v.id)request31=std::strncmp(v.name,"3.1.",4)==0;}
         const bool explicitOurs=requested&&requested->versionId==wfFsr4VersionId;
         const bool wantsOurs=explicitOurs||!requested||(original.upgrade31&&request31);
-        if(!wantsOurs){if(original.traceEnabled)fprintf(stderr,"FSR4_ADMISSION bypass=requested_provider id=%llx available=%zu\n",(unsigned long long)(requested?requested->versionId:0),available.size());return original.create(context,header,callbacks);}
+        if(!wantsOurs){if(original.traceEnabled)fprintf(stderr,"FSR4_ADMISSION bypass=requested_provider id=%llx available=%zu\n",(unsigned long long)(requested?requested->versionId:0),available.size());return createOriginal(context,header,callbacks);}
         if(!fallbackId)return FFX_API_RETURN_NO_PROVIDER;
         auto create=*reinterpret_cast<ffxCreateContextDescUpscale*>(header);
         ffxCreateBackendDX12Desc backend{};backend.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;backend.device=device;
@@ -173,14 +200,15 @@ extern "C" FFX_API_ENTRY ffxReturnCode_t ffxCreateContext(ffxContext* context,ff
     }catch(const std::bad_alloc&){return FFX_API_RETURN_ERROR_MEMORY;}catch(...){return FFX_API_RETURN_ERROR_RUNTIME_ERROR;}
 }
 extern "C" FFX_API_ENTRY ffxReturnCode_t ffxDestroyContext(ffxContext* context,const ffxAllocationCallbacks* callbacks) {
-    try {if(!initialize())return FFX_API_RETURN_NO_PROVIDER;auto state=find(context);if(!state)return original.destroy(context,callbacks);
+    try {if(!initialize())return FFX_API_RETURN_NO_PROVIDER;auto state=find(context);if(!state)return original.nativeFg?
+            original.nativeFg->destroyGame(context,callbacks):original.destroy(context,callbacks);
         std::lock_guard<std::mutex> lock(state->mutex);const auto key=*context;const auto rc=original.destroy(context,callbacks);
         if(rc==FFX_API_RETURN_OK){std::lock_guard<std::mutex> mapLock(contextsMutex);contexts.erase(key);}return rc;
     }catch(...){return FFX_API_RETURN_ERROR_RUNTIME_ERROR;}
 }
 extern "C" FFX_API_ENTRY ffxReturnCode_t ffxConfigure(ffxContext* context,const ffxConfigureDescHeader* header) {
     try {if(!initialize())return FFX_API_RETURN_NO_PROVIDER;auto state=find(context);
-        if(!state){const auto rc=original.configure(context,header);
+        if(!state){const auto rc=original.nativeFg?original.nativeFg->configureGame(context,header):original.configure(context,header);
             if(original.traceEnabled)traceConfigure(context,header,rc,false,false);return rc;}
         std::lock_guard<std::mutex> lock(state->mutex);const auto rc=original.configure(context,header);
         // Explicit SDK defaults do not change the original provider's semantics.
@@ -216,19 +244,21 @@ extern "C" FFX_API_ENTRY ffxReturnCode_t ffxQuery(ffxContext* context,ffxQueryDe
             if(capacity<*q->outputCount)return FFX_API_RETURN_ERROR_PARAMETER;
             if(q->versionIds)q->versionIds[0]=wfFsr4VersionId;if(q->versionNames)q->versionNames[0]=versionName;
             for(size_t i=0;i<available.size();++i){if(q->versionIds)q->versionIds[i+1]=available[i].id;if(q->versionNames)q->versionNames[i+1]=available[i].name;}return FFX_API_RETURN_OK;}
-        return original.query(context,header);
+        return original.nativeFg?original.nativeFg->queryGame(context,header):original.query(context,header);
     }catch(const std::bad_alloc&){return FFX_API_RETURN_ERROR_MEMORY;}catch(...){return FFX_API_RETURN_ERROR_RUNTIME_ERROR;}
 }
 extern "C" FFX_API_ENTRY ffxReturnCode_t ffxDispatch(ffxContext* context,const ffxDispatchDescHeader* header) {
-    try {if(!initialize())return FFX_API_RETURN_NO_PROVIDER;if(original.traceEnabled)traceDispatch(context,header);auto state=find(context);if(!state)return original.dispatch(context,header);
+    try {if(!initialize())return FFX_API_RETURN_NO_PROVIDER;if(original.traceEnabled)traceDispatch(context,header);auto state=find(context);if(!state)return original.nativeFg?
+            original.nativeFg->dispatchGame(context,header):original.dispatch(context,header);
         if(!header)return FFX_API_RETURN_ERROR_PARAMETER;std::lock_guard<std::mutex> lock(state->mutex);
         if(header->type==FFX_API_DISPATCH_DESC_TYPE_UPSCALE){const auto& request=*reinterpret_cast<const ffxDispatchDescUpscale*>(header);
             if(state->renderer&&!state->disabled){std::string why;
                 if(state->renderer->dispatch(request,why)){notifyFrameGeneration(request,state->upscaleFlags);++state->status.fsr4Dispatches;state->status.backend=4;state->status.allocatedBytes=state->renderer->allocatedBytes();state->originalNeedsReset=true;reason(*state,"FSR4 dispatched");if(original.traceEnabled)traceRoute(4,state->status.fsr4Dispatches,state->status.originalDispatches,state->status.reason);return FFX_API_RETURN_OK;}
                 reason(*state,why.c_str());state->renderer->invalidateHistory();}
             auto copy=request;if(state->originalNeedsReset)copy.reset=true;
-            const auto rc=original.dispatch(context,&copy.header);
-            if(rc==FFX_API_RETURN_OK){notifyFrameGeneration(copy,state->upscaleFlags);++state->status.originalDispatches;state->status.backend=0;state->originalNeedsReset=false;if(original.traceEnabled)traceRoute(0,state->status.fsr4Dispatches,state->status.originalDispatches,state->status.reason);}return rc;
+            const auto& input=state->originalNeedsReset?copy:request;
+            const auto rc=original.dispatch(context,&input.header);
+            if(rc==FFX_API_RETURN_OK){notifyFrameGeneration(input,state->upscaleFlags,true);++state->status.originalDispatches;state->status.backend=0;state->originalNeedsReset=false;if(original.traceEnabled)traceRoute(0,state->status.fsr4Dispatches,state->status.originalDispatches,state->status.reason);}return rc;
         }
         const auto rc=original.dispatch(context,header);if(state->renderer)state->renderer->invalidateHistory();return rc;
     }catch(const std::bad_alloc&){return FFX_API_RETURN_ERROR_MEMORY;}catch(...){return FFX_API_RETURN_ERROR_RUNTIME_ERROR;}

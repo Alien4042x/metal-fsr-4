@@ -10,6 +10,11 @@
 #include "../../experimental/fg401/game/camera_probe.hpp"
 #endif
 #include "hud_command_trace.hpp"
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+namespace wfNativeGraph {
+    bool submit(ID3D12CommandQueue*, UINT, ID3D12CommandList*const*) noexcept;
+}
+#endif
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
 #include "hud_edge_capture.hpp"
 #endif
@@ -33,7 +38,11 @@ static void STDMETHODCALLTYPE downstreamExecute(ID3D12CommandQueue* queue,UINT c
     // The exclusive FG401 owner already claimed its one SDK list above
     // the upscaler observer. Do not consult the DXGI split of another
     // queue while forwarding unrelated game or upscaler submissions.
-    if(wfGame401::live.load(std::memory_order_acquire)){
+    if(wfGame401::live.load(std::memory_order_acquire)
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+       || metalFgShaderCache::nativeReady.load(std::memory_order_acquire)
+#endif
+    ){
         queueOriginal(queue,count,lists);
         return;
     }
@@ -46,6 +55,9 @@ static void STDMETHODCALLTYPE downstreamExecute(ID3D12CommandQueue* queue,UINT c
 }
 
 static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    if (wfNativeGraph::submit(queue,count,lists)) return;
+#endif
 #ifdef WF_FG401_GAME
     if (wfGame401::submit(queue,count,lists)) return;
 #endif

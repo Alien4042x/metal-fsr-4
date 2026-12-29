@@ -19,37 +19,68 @@ kernels and connects them to a game’s render loop.
 2. **Upscale in Wine.** A Windows FidelityFX DLL receives the game’s color,
    depth and motion vectors. The D3D12 bridge passes them to an ARM64 macOS
    library through Wine’s Unixlib interface. The library runs the upscaler in
-   Metal and returns the output to the game. With `--embed-assets`, the macOS
-   library carries its own shaders, weights and graph, so the upscaler ships
-   as one `lib/` directory.
-3. **Generate and present.** In the tested frame generation setup, the
-   [DXGI bridge](src/dxgi/game_adapter.hpp) captures the scene before the HUD
-   and reads the game’s current camera. AMD Frame Generation produces an
-   intermediate frame and the bridge schedules both outputs.
+   Metal and returns the output to the game. Both macOS libraries carry
+   their own shaders and model data.
+3. **Generate and present.** The [FG bridge](src/dxgi/native_fg_graph.hpp)
+   runs the AMD neural passes in Metal. Games with their own AMD FG keep
+   control of presentation. For compatible renderers without a game FG
+   request, the [DXGI adapter](src/dxgi/game_adapter.hpp) captures the scene
+   before the HUD and schedules both outputs.
 
 ## Quick start
 
-Copy the supplied `lib/` directory to
-`~/Library/Application Support/Hedera/Runtimes/MetalFSR4/lib`.
-In a Hedera build with the **Upscaler** setting, choose **AMD FSR 4** for
-the game or its bottle, save the profile, then launch the game normally.
-Hedera sets the DLL override and library path for supported direct EXE
-launches with D3DMetal. Enable FSR in the game's graphics settings.
+The [combined build](docs/build.md) produces a single ZIP with FSR 4.1.2 Lite
+and AMD Frame Generation 4.0.2. Older upscaler-only downloads lack the
+`lib/wine/fg-4.0.2/` directory.
 
-The release package contains the FSR 4.1.2 Lite upscaler for supported FSR
-profiles at 3440 × 1440. AMD FG 4.0.2 was tested separately on M4 Pro and
-requires its own DXGI integration.
+**This build requires 3440 × 1440 output.** Choose Quality, Balanced,
+Performance or Ultra Performance with a fixed render scale. The FSR 4.1.2
+Lite path requires a compatible game input format and a request with
+sharpening enabled. Dynamic resolution and Native AA use the game's
+original provider.
 
-## Upgrading a game's FSR 3.1
+1. Follow the [installation guide](docs/install.md) to merge `lib/` into a
+   compatible Wine runtime with D3DMetal. Keep the system DXGI in place.
+2. Select AMD FSR 4 in the launcher or [start Wine directly](docs/build.md#direct-launch).
+3. Select AMD FSR in the game.
 
-With the FidelityFX adapter loaded, `Enabled_Metal_FSR4=1` enables the FSR 4
-provider. `METAL_FSR4_UPGRADE31=1` also lets it handle compatible requests
-that explicitly target FSR 3.1. Use both flags when upgrading a game's
-existing FSR 3.1 option. The game can keep its original menu label.
+**Frame generation is optional and off by default.** Try it per game. If
+the game has an AMD Frame Generation option, turn it on there too. The
+switch requests AMD FG 4.0.2 where supported. The game may keep its own
+version or run without interpolation. If you see stutter, disable the
+launcher’s FG option and restart the game. You can keep FSR 4 upscaling on.
 
-Unsupported inputs fall back to the original AMD provider. A game without a
-compatible Direct3D 12 FidelityFX upscaling call needs a separate integration.
-Frame generation is enabled separately.
+## Choosing the providers
+
+With [patched Wine](patches/SUPPORTED_VERSIONS.md), the matching libraries
+and D3DMetal already configured, start the game directly from a terminal.
+
+```sh
+Enabled_Metal_FSR4=1 Enabled_Metal_FG=1 wine "/path/to/game.exe"
+```
+
+You can also start a Windows launcher this way if it passes its environment
+to the game. Fully quit the launcher first. Wine selects the adapters when
+the game loads its DX12 FidelityFX DLLs. No Python wrapper or game folder
+edits are needed.
+
+| `Enabled_Metal_FSR4` | `Enabled_Metal_FG` | Requested upscaler | Requested frame generation |
+|---|---|---|---|
+| 0 | 0 | Game | Game |
+| 1 | 0 | FSR 4.1.2 | Game |
+| 0 | 1 | Game | AMD FG 4.0.2 |
+| 1 | 1 | FSR 4.1.2 | AMD FG 4.0.2 |
+
+“Game” preserves the game's own settings, including Off. Each switch is
+independent. If the game controls AMD FG, enable it in the game menu.
+Games that dispatch interpolation themselves without a generation callback
+keep their own FG, even with both switches set. The upscaler can still run.
+Wine checks the renderer’s imports, without a list of game names.
+
+With `Enabled_Metal_FSR4=1`, compatible FSR 3.1.x requests are upgraded
+by default unless an existing profile overrides this. Set
+`METAL_FSR4_UPGRADE31=0` to keep explicit 3.1 requests on the original
+provider. The game's menu labels may stay the same.
 
 ## Known issues
 
@@ -66,11 +97,18 @@ adapter with LLVM-MinGW.
 
 ## AMD Frame Generation
 
-The optional KCD2 add-on pairs AMD FG 4.0.2 with FSR 4.1.2. Both FG shader
-sets ship inside `metal-fg.dylib`. The add-on needs Hedera's
-process-scoped DXGI patch and a per-game launch profile. The ZIP README
-lists the environment variables for Steam and the game.
-[FG build instructions](docs/build.md#amd-frame-generation-add-on)
+The [Wine patch](patches/SUPPORTED_VERSIONS.md) recognizes renderers that
+import D3D12, DXGI and a FidelityFX loader or upscaler together. A separate
+AMD FG import keeps the game’s presentation path. If the game requests its
+own AMD swapchain later, the DXGI adapter yields. Renderers that load
+FidelityFX dynamically may miss the early DXGI hook.
+
+The game-controlled upgrade needs a compatible generation callback and
+current camera data. The DXGI path also needs a recognized camera buffer
+layout and a clean scene before the HUD. A matching import alone cannot
+guarantee interpolation. The game-controlled upgrade currently requires
+AMD's 3.1.7 swapchain. Loading the two adapters alone does not confirm
+that either effect is running.
 
 ## License
 

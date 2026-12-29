@@ -412,7 +412,7 @@ inline void install(Device* d,Queue* q,Log log)noexcept{
             log("CAMERA unavailable=observer admitted=0");return;
         }
         active.store(&p,std::memory_order_release);
-        log("CAMERA installed=1 mode=%s",p.live?"kcd2":"observe_only");
+        log("CAMERA installed=1 mode=%s",p.live?"live":"observe_only");
     });}catch(...){log("CAMERA unavailable=exception admitted=0");}
 }
 }
