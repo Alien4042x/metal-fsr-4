@@ -1,0 +1,69 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3395,6 +3395,8 @@
+ }
+ 
+ #ifdef __arm64ec__
++#include "process_dxgi_proxy.h"
++
+ static const WCHAR dxgi_system_path[] = L"\\??\\C:\\windows\\system32\\dxgi.dll";
+ 
+ /* The Windows overlay loads into the rendering process, whose executable
+@@ -3547,6 +3549,10 @@
+     /* Win 7/2008R2 and up seem to re-enable WoW64 FS redirection when loading libraries */
+     RtlWow64EnableFsRedirectionEx( 0, &wow64_old_value );
+ 
++#ifdef __arm64ec__
++    if (!wcsicmp( libname, L"dxgi.dll" ) &&
++        !(status = open_process_dxgi_proxy( nt_name, pwm, mapping, image_info, id ))) goto done;
++#endif
+ #if defined(__arm64ec__) || defined(__i386__)
+     if (!contains_path( libname ) &&
+         (status = open_graphics_runtime_alias( libname, nt_name, pwm, mapping,
+diff --git a/dlls/ntdll/process_dxgi_proxy.h b/dlls/ntdll/process_dxgi_proxy.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/ntdll/process_dxgi_proxy.h
+@@ -0,0 +1,41 @@
++/* WineForge-Internal: arm64/process-dxgi-proxy.
++ * Opt in for one executable's bare DXGI imports. Explicit paths continue to
++ * resolve through the normal loader so a proxy can open the original backend. */
++static NTSTATUS open_process_dxgi_proxy( UNICODE_STRING *nt_name, WINE_MODREF **pwm,
++                                        HANDLE *mapping, SECTION_IMAGE_INFORMATION *info,
++                                        struct file_id *id )
++{
++    static const WCHAR proxy_exe[] = L"WINE_DXGI_PROXY_EXE";
++    static const WCHAR proxy_dll[] = L"WINE_DXGI_PROXY_DLL";
++    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
++    const WCHAR *image = params ? params->ImagePathName.Buffer : NULL;
++    const WCHAR *basename = image ? wcsrchr( image, '\\' ) : NULL, *module;
++    WCHAR exe[MAX_PATH], dll[1024];
++    SIZE_T length;
++    NTSTATUS status;
++
++    if (!basename || !*++basename) return STATUS_DLL_NOT_FOUND;
++    status = RtlQueryEnvironmentVariable( NULL, proxy_exe, ARRAY_SIZE(proxy_exe) - 1,
++                                          exe, ARRAY_SIZE(exe), &length );
++    if (status || length != wcslen( basename ) || wcsnicmp( basename, exe, length ))
++        return STATUS_DLL_NOT_FOUND;
++
++    status = RtlQueryEnvironmentVariable( NULL, proxy_dll, ARRAY_SIZE(proxy_dll) - 1,
++                                          dll, ARRAY_SIZE(dll), &length );
++    if (status || length >= ARRAY_SIZE(dll)) return STATUS_DLL_NOT_FOUND;
++    dll[length] = 0;
++    if (RtlDetermineDosPathNameType_U( dll ) != RtlPathTypeDriveAbsolute ||
++        !(module = wcsrchr( dll, '\\' )) || wcsicmp( module + 1, L"dxgi.dll" ))
++        return STATUS_DLL_NOT_FOUND;
++
++    if (RtlDosPathNameToNtPathName_U_WithStatus( dll, nt_name, NULL, NULL ))
++        return STATUS_DLL_NOT_FOUND;
++    if (!(status = open_dll_file( nt_name, pwm, mapping, info, id )))
++    {
++        TRACE( "process DXGI proxy %s for %s\n", debugstr_us(nt_name), debugstr_w(basename) );
++        return STATUS_SUCCESS;
++    }
++    RtlFreeUnicodeString( nt_name );
++    nt_name->Buffer = NULL;
++    return STATUS_DLL_NOT_FOUND;
++}
