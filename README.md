@@ -38,6 +38,12 @@ Performance or Ultra Performance with a fixed render scale. The FSR 4.1.2
 Lite path accepts compatible inputs with or without sharpening. Dynamic
 resolution and Native AA use the game's original provider.
 
+**AMD Frame Generation 4.0.2 requires Windows 11 (build 22000 or newer)**
+in the game's Wine bottle. Windows 10 (build 19045) supports FSR 4.1.2 Lite
+upscaling, but the game may keep its own frame generation or run without
+FG. If you use Windows Steam, fully quit it before changing the bottle's
+Windows version, then restart it.
+
 1. Follow the [installation guide](docs/install.md) to merge `lib/` into a
    compatible Wine runtime with D3DMetal. Keep the system DXGI in place.
 2. Select AMD FSR 4 in the launcher or [start Wine directly](docs/build.md#direct-launch).

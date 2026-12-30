@@ -7,6 +7,12 @@ Balanced, Performance or Ultra Performance preset with compatible inputs.
 Sharpening is optional with matching updated libraries. Dynamic resolution
 and Native AA keep the original upscaler.
 
+**AMD Frame Generation 4.0.2 requires Windows 11 (build 22000 or newer)**
+in the game's Wine bottle. Windows 10 (build 19045) supports FSR 4.1.2 Lite
+upscaling, but the game may keep its own frame generation or run without
+FG. If you use Windows Steam, fully quit it before changing the bottle's
+Windows version, then restart it.
+
 ## Install
 
 1. Use a compatible Wine build with the [FidelityFX and DXGI patches](https://github.com/Alien4042x/metal-fsr-4/tree/main/patches).
