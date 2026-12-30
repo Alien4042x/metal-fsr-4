@@ -1,8 +1,11 @@
 #pragma once
 // Same PE/Unix packet and page mapping checks as the existing Wine transport.
-// Only the opt-in Cube and KCD2 tests include this implementation.
+// Shared by the packaged Metal library and the standalone Cube checks.
 #include "encoder.hpp"
 #include "../../src/runtime/fsr4_model_presets.hpp"
+#ifdef WF_FSR412_MOTION_PROBE
+#include "motion_probe.hpp"
+#endif
 
 namespace fsr412 {
 #ifdef WF_FSR412_INLINE_DEPTH
@@ -24,7 +27,7 @@ struct CubeLibrary {
     NSString *root;
     NSDictionary *manifest;
     Pipelines pipes;
-    Pipeline depth,rcas;
+    Pipeline depth,rcas,opaque;
 
     static Pipeline pipeline(NSString *source, NSString *name) {
         MTLCompileOptions *opts=[MTLCompileOptions new];
@@ -52,6 +55,17 @@ struct CubeLibrary {
 #endif
         NSData *msl=readFile(root,@"cube/rcas.metal",@CUBE_RCAS_SHA);
         rcas=pipeline([[NSString alloc] initWithData:msl encoding:NSUTF8StringEncoding],@"fsr_rcas_pass");
+        // With RCAS disabled the model already emits linear HDR, with B in alpha.
+        // Preserve the RGB half values and make the result opaque for the game.
+        opaque=pipeline([NSString stringWithUTF8String:R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void opaqueOutput(texture2d<half, access::read> src [[texture(1)]],
+                         texture2d<half, access::write> dst [[texture(2)]],
+                         uint2 p [[thread_position_in_grid]]) {
+    dst.write(half4(src.read(p).rgb, half(1)), p);
+}
+)MSL"],@"opaqueOutput");
     }
 };
 
@@ -91,6 +105,10 @@ struct CubeContext {
         if (!cached || cached->rcas.device!=device || ![cached->root isEqual:folder])
             cached=std::make_shared<CubeLibrary>(folder);
         lib=cached;
+        a->params.format[0]=wfLiteUnsharpened;
+#ifdef WF_FSR412_PACKED_INPUT
+        a->params.format[1]=wfLiteFloatColorDepth;
+#endif
         if (a->params.reserved==wfMapRequest) {
             persistent=true;
             a->params.reserved=wfMapAccepted;
@@ -117,7 +135,7 @@ struct CubeContext {
         return t;
     }
 
-    void start(const Fsr4FrameParams& p, [[maybe_unused]] bool packedInput) {
+    void start(const Fsr4FrameParams& p, [[maybe_unused]] bool floatDepth) {
         unsigned rw=p.renderWidth, rh=p.renderHeight;
         auto model=fsr4ModelForSize(W,H,rw,rh);
         need(model!=Fsr4ModelPreset::Unsupported && model!=Fsr4ModelPreset::NativeAA,"unexpected Cube profile");
@@ -130,7 +148,7 @@ struct CubeContext {
         g.autoexp=image(MTLPixelFormatR32Float,2,1);
         g.exposure=image(MTLPixelFormatRG32Float,1,1,true);
 #ifndef WF_FSR412_INLINE_DEPTH
-        if (!packedInput) g.depth=image(MTLPixelFormatR32Float,rw,rh);
+        if (!floatDepth) g.depth=image(MTLPixelFormatR32Float,rw,rh);
 #endif
         need(owned<400ull*1024*1024,"Lite resource budget");
     }
@@ -144,16 +162,19 @@ struct CubeContext {
         unsigned rw=p.renderWidth,rh=p.renderHeight;
         need(p.width==W && p.height==H && rw && rh && rw<=W && rh<=H &&
              a->frame==frames && (frames || p.reset==1) && p.reset<=1,"Lite frame contract");
-        bool packedInput=false;
+        const bool packedColor=p.format[0]==26;
+        bool floatDepth=false;
 #ifdef WF_FSR412_PACKED_INPUT
-        packedInput=p.format[0]==26 && p.format[1]==19 && p.format[2]==34 && p.format[3]==2;
+        floatDepth=(packedColor || p.format[0]==10) && p.format[1]==19 && p.format[2]==34 && p.format[3]==2;
 #endif
-        need(packedInput || (p.format[0]==10 && p.format[1]==cubeDepthFormat && p.format[2]==34 && p.format[3]==54),
+        need(floatDepth || (p.format[0]==10 && p.format[1]==cubeDepthFormat && p.format[2]==34 && p.format[3]==54),
              "unexpected Cube color, depth, motion or exposure format");
-        need(p.inverted==1 && !p.jittered && p.reserved==1 && p.padding>=.25f && p.padding<=1.f &&
+        const bool sharpen=p.reserved==1;
+        need(p.inverted==1 && !p.jittered && p.reserved<=1 &&
+             (sharpen ? p.padding>=.25f && p.padding<=1.f : p.padding==0.f) &&
              std::isfinite(p.exposure) && p.exposure>0 && std::isfinite(p.jx) && std::isfinite(p.jy) &&
              std::isfinite(p.mvx) && std::isfinite(p.mvy),"Lite constants");
-        const unsigned bpp[]={packedInput?4u:8u,4,4,packedInput?16u:2u};
+        const unsigned bpp[]={packedColor?4u:8u,4,4,floatDepth?16u:2u};
         Buffer buffers[4];
         for(unsigned i=0;i<4;i++) {
             unsigned w=i==3?1:rw,h=i==3?1:rh;
@@ -168,22 +189,22 @@ struct CubeContext {
         Texture dest=view(result,rgba,W,H,p.outputPitch,true);
         if (!graph || graph->c.renderW!=rw || graph->c.renderH!=rh) {
             need(p.reset,"profile change without reset");
-            start(p,packedInput);
+            start(p,floatDepth);
         }
         auto& g=*graph;
         auto& c=g.c;
-        g.color=view(buffers[0],packedInput?MTLPixelFormatRG11B10Float:rgba,rw,rh,p.pitch[0],false);
+        g.color=view(buffers[0],packedColor?MTLPixelFormatRG11B10Float:rgba,rw,rh,p.pitch[0],false);
         g.mv=view(buffers[2],MTLPixelFormatRG16Float,rw,rh,p.pitch[2],false);
 #ifdef WF_FSR412_INLINE_DEPTH
         g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
 #else
         // D3D12 copies only the four-byte depth plane from D32S8.
-        if (packedInput) g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
+        if (floatDepth) g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
 #endif
 #ifdef WF_FSR412_TRANSFER_STAMPS
         const auto ready=now();
 #endif
-        const float expValue=packedInput ? *static_cast<const float*>(buffers[3].contents)
+        const float expValue=floatDepth ? *static_cast<const float*>(buffers[3].contents)
             : float(*static_cast<const _Float16*>(buffers[3].contents));
         need(std::isfinite(expValue) && expValue>=0,"exposure input");
         float exposure[]={expValue,0};
@@ -191,7 +212,7 @@ struct CubeContext {
         c.jitter[0]=p.jx; c.jitter[1]=p.jy;
         c.motionScale[0]=p.mvx; c.motionScale[1]=p.mvy;
         c.reset=p.reset; c.preExposure=p.exposure; c.prevExposure=p.reset?p.exposure:previous;
-        c.rcas=1; c.sharpness=1.f+std::log2(p.padding)*.5f;
+        c.rcas=p.reserved; c.sharpness=sharpen ? 1.f+std::log2(p.padding)*.5f : 0.f;
         auto cb=[queue commandBuffer];
         need(cb!=nil,"Lite command buffer");
         if (p.reset) {
@@ -207,7 +228,7 @@ struct CubeContext {
             [blit endEncoding];
         }
 #ifndef WF_FSR412_INLINE_DEPTH
-        if (!packedInput) {
+        if (!floatDepth) {
             auto depthEncoder=[cb computeCommandEncoder];
             need(depthEncoder!=nil,"depth encoder");
             unsigned stride=p.pitch[1]/4;
@@ -219,18 +240,23 @@ struct CubeContext {
             [depthEncoder endEncoding];
         }
 #endif
-        g.encode(cb,true);
-        // The RCAS variant accepts the network's log-space output and converts
-        // to linear HDR. The modified fourth component is opaque for the HUD.
-        struct RCAS {float sharp; uint32_t unused[3]; float preExposure; uint32_t pad[3];};
-        static_assert(sizeof(RCAS)==32);
-        RCAS params={p.padding,{},p.exposure,{}};
+        g.encode(cb,sharpen);
         auto enc=[cb computeCommandEncoder];
-        need(enc!=nil,"RCAS encoder");
-        [enc setComputePipelineState:lib->rcas];
-        [enc setBytes:&params length:sizeof(params) atIndex:0];
-        [enc setTexture:g.exposure atIndex:0]; [enc setTexture:g.output atIndex:1]; [enc setTexture:dest atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(W/16,H/16,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        need(enc!=nil,"Lite output encoder");
+        [enc setTexture:g.output atIndex:1]; [enc setTexture:dest atIndex:2];
+        if (sharpen) {
+            // RCAS consumes the log-space output and converts to linear HDR.
+            struct RCAS {float sharp; uint32_t unused[3]; float preExposure; uint32_t pad[3];};
+            static_assert(sizeof(RCAS)==32);
+            RCAS params={p.padding,{},p.exposure,{}};
+            [enc setComputePipelineState:lib->rcas];
+            [enc setBytes:&params length:sizeof(params) atIndex:0];
+            [enc setTexture:g.exposure atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(W/16,H/16,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        } else {
+            [enc setComputePipelineState:lib->opaque];
+            [enc dispatchThreads:MTLSizeMake(W,H,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+        }
         [enc endEncoding];
         auto done=dispatch_semaphore_create(0);
         [cb addCompletedHandler:^(id<MTLCommandBuffer>){dispatch_semaphore_signal(done);}];
@@ -245,11 +271,15 @@ struct CubeContext {
 #ifdef WF_FSR412_INLINE_DEPTH
         g.depth=nil;
 #else
-        if (packedInput) g.depth=nil;
+        if (floatDepth) g.depth=nil;
 #endif
         need(cb.status==MTLCommandBufferStatusCompleted && cb.GPUEndTime>cb.GPUStartTime &&
              cb.GPUStartTime>0,"Lite GPU completion or timestamps");
         a->gpuMs=(cb.GPUEndTime-cb.GPUStartTime)*1000;
+#ifdef WF_FSR412_MOTION_PROBE
+        if (floatDepth && frames%120<12)
+            sampleMotion(p,frames+1,buffers[1].contents,buffers[2].contents);
+#endif
 #ifdef WF_FSR412_TRANSFER_STAMPS
         printf("TRANSFER_METAL seq=%u alias_ns=%llu encode_ns=%llu submit_ns=%llu complete_ns=%llu start_ns=%llu end_ns=%llu\n",
                frames+1,ready-entered,submit-ready,submit,now(),
@@ -267,8 +297,8 @@ struct CubeContext {
         if (frames<2 || p.reset || (frames+1)%60==0)
             fprintf(stderr,"KCD_LITE pid=%d model=FSR4L-i8 version=4.1.2 graph=%s frame=%u "
                 "render=%ux%u display=%ux%u passes=10 rcas=%.4f mv=%.4f,%.4f exposure=%.5f "
-                "reset=%u gpu_ms=%.6f\n",int(getpid()),CUBE_GRAPH_SHA,frames+1,rw,rh,W,H,
-                c.sharpness,p.mvx,p.mvy,expValue,p.reset,a->gpuMs);
+                "reset=%u gpu_ms=%.6f sharpen=%u\n",int(getpid()),CUBE_GRAPH_SHA,frames+1,rw,rh,W,H,
+                c.sharpness,p.mvx,p.mvy,expValue,p.reset,a->gpuMs,c.rcas);
 #else
         if (!frames || p.reset) printf("CUBE_LITE model=FSR4L-i8 version=4.1.2 graph=%s render=%ux%u display=%ux%u "
             "passes=10 depth=24 rcas=%.4f mv=%.4f,%.4f exposure=%.4f alpha=1 reset=%u\n",

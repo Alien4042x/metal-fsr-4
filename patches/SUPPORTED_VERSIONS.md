@@ -2,8 +2,13 @@
 
 These patches target Wine 12.0-rc3 with the graphics runtime resolver
 from the [prerequisites](https://github.com/Alien4042x/hedera-patches/tree/main/fg-4.0.2).
-The [adapter patch](amdxc64.patch) adds the standalone build in
-`dlls/amdxc64/`. The [DXGI patch](process-dxgi-proxy.patch) adds the
+The [adapter patch](amdxc64.patch) registers `dlls/amdxc64/` in Wine's
+normal build and install targets. Apply it before configuring Wine unless
+the Hedera builder has already applied it. Wineboot installs the ARM64X
+builtin in system32 on Apple silicon. Use `wineboot.exe -u` with the target
+prefix when updating an older installation. The rebuilt DXGI proxy uses
+the private x64 adapter for prefixes without the builtin.
+The [DXGI patch](process-dxgi-proxy.patch) adds the
 ARM64EC import hook in `dlls/ntdll/loader.c` and keeps the lookup in
 `dlls/ntdll/amdfsr4_proxy.h`.
 
@@ -20,12 +25,19 @@ backend. It respects an explicit backend and a custom runtime path.
 Other Wine builds need their own working D3DMetal configuration.
 
 With D3DMetal and `Enabled_Metal_FG=1`, Wine checks the active import chain
-when resolving a bare `dxgi.dll` request. One application module must import
-DXGI, D3D12 and the FidelityFX DX12 loader or upscaler together. A separate
-FG or swapchain import takes precedence. An inherited switch alone cannot
-redirect a launcher or helper. Explicit backend paths keep their normal route.
+when resolving a bare `dxgi.dll` request. Wine checks normal and delay
+imports without loading delayed DLLs. A renderer qualifies when it imports
+DXGI, D3D12 and the FidelityFX DX12 loader or upscaler.
 
-This check runs during import resolution. It cannot replace DXGI that has
-already loaded. Games that load FidelityFX later can still use their own
-AMD FG through the FidelityFX adapters. A compatible generation callback
-is required for the native upgrade. Rebuild Wine after changing the patch.
+Some engines load graphics plugins before the renderer. A plugin that imports
+DXGI directly and delay-loads D3D12 can also qualify if Wine has already
+initialized both its FidelityFX loader and upscaler in the plugin directory.
+An already loaded FG or swapchain provider prevents this early selection.
+Separate FG or swapchain imports in the active chain keep presentation with
+the game. Explicit backend paths keep their normal route.
+
+Loading FidelityFX after DXGI is bound does not replace the existing swapchain.
+Wine can still select the upscaler and game-controlled FG adapters when those
+libraries load. Upgrading FG requires a compatible generation
+callback, camera data and a supported swapchain. Rebuild Wine after
+changing the patch.

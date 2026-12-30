@@ -158,12 +158,13 @@ struct FrameGenerationBridge {
  }
  // Call at swapchain creation, before the application acquires back buffers.
  // The SDK Wrap API replaces the caller-owned interface in place.
- IDXGISwapChain4* wrapSwap(IDXGISwapChain4*& applicationSwap,ID3D12CommandQueue* queue){
+ IDXGISwapChain4* wrapSwap(IDXGISwapChain4*& applicationSwap,ID3D12CommandQueue* queue,
+                           uint32_t apiVersion=FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION){
   std::lock_guard<std::recursive_mutex> lock(hostMutex);
   need(context&&!swapContext&&applicationSwap&&queue,"FG wrap lifetime");
   DXGI_SWAP_CHAIN_DESC1 desc{};check(applicationSwap->GetDesc1(&desc),"FG existing swap description");
   need(desc.Width==W&&desc.Height==H,"FG existing swap dimensions");
-  ffxCreateContextDescFrameGenerationSwapChainVersionDX12 abi{};abi.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;abi.version=FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
+  ffxCreateContextDescFrameGenerationSwapChainVersionDX12 abi{};abi.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;abi.version=apiVersion;
   ffxCreateContextDescFrameGenerationSwapChainWrapDX12 cfg{};cfg.header={FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WRAP_DX12,&abi.header};cfg.swapchain=&applicationSwap;cfg.gameQueue=queue;
   auto rc=create(&swapContext,&cfg.header,nullptr);
   printf("FG_SWAPCHAIN_WRAP rc=%u\n",unsigned(rc));fflush(stdout);

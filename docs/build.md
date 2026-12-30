@@ -100,3 +100,5 @@ The combined build includes the former add-on. The [Wine patches](../patches/SUP
 belong in the Wine source tree and are distributed separately from the ZIP.
 The DXGI adapter reads both shader sets from `metal-fg.dylib`. No extra
 shader directories or per-game executable lists are required.
+
+See the [Grounded 2 test notes](grounded2.md) for the Unreal interpolation setting and the checks for game-controlled FG.

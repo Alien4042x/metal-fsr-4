@@ -4,6 +4,10 @@
 // Only op=0 uses params.reserved to negotiate a mapping lifetime. A peer
 // that does not understand the request never returns the distinct reply.
 constexpr uint32_t wfMapRequest=0x57464d31, wfMapAccepted=0x57464d32;
+// op=0 only. Older libraries leave format[0] zero. Check before any GPU copies.
+constexpr uint32_t wfLiteUnsharpened=0x57465531;
+// op=0, format[1]. The peer accepts RGBA16F color with a D32S8 depth plane.
+constexpr uint32_t wfLiteFloatColorDepth=0x57464331;
 // Fixed-width process-local synchronous PE/Unix ABI; no COM/Metal pointer crosses it.
 struct Fsr4FrameParams {
  uint32_t width,height,renderWidth,renderHeight;

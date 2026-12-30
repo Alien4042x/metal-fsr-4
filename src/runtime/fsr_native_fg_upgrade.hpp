@@ -134,10 +134,11 @@ class FsrNativeFgUpgrade {
         ffxQueryGetProviderVersion swapVersion{};
         swapVersion.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
         auto swap = state.swap;
-        // The game keeps its own swapchain. Only the paired SDK's tested
-        // swapchain version can accept a context from the bundled DLL.
-        if (original.query(&swap, &swapVersion.header) || !swapVersion.versionName ||
-            strcmp(swapVersion.versionName, "3.1.7")) return false;
+        // Only use swapchains tested with a separate ML provider. The
+        // game owns the ABI descriptor and its original swapchain context.
+        if (original.query(&swap, &swapVersion.header) || !swapVersion.versionName) return false;
+        const auto* version = swapVersion.versionName;
+        if (strcmp(version, "3.1.7") && strcmp(version, "3.1.6")) return false;
         std::call_once(discoverPackage, [this] { loadPackage(); });
         return prepareTranslation && prepareTranslation(state.backend.device, bundledProvider);
     }

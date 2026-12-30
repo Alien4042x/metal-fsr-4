@@ -14,6 +14,7 @@
 #include <vector>
 #ifdef WF_FG_PACKED_ASSETS
 #include "tail/abi.hpp"
+#include "../../src/dxgi/fg_runtime.hpp"
 #include "../../src/bridge/wine_unix_dispatch.hpp"
 #include <array>
 #include <winternl.h>
@@ -329,7 +330,8 @@ static bool prepare(ID3D12Device* device) {
     if (!table || !table[11] || table[11] == reinterpret_cast<void*>(&intercept)) return false;
 #if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
     if (native) {
-        const auto adapterPath = native->directory + L"amdxc64.dll";
+        const auto adapterPath = wfFgRuntime::matrixAdapterPath(native->directory);
+        if (adapterPath.empty()) return false;
         auto adapter = LoadLibraryExW(adapterPath.c_str(), nullptr,
                                      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!adapter) return false;

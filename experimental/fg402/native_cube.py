@@ -3,6 +3,12 @@
 
 python3 experimental/fg402/native_cube.py --candidate DIR --case 01 --case 11
 
+For a packaged Wine with automatic DLL selection and a local game SDK pair:
+python3 experimental/fg402/native_cube.py --runtime WINE --standalone-316 PROVIDERS --case 10 --case 11
+This variant delay-loads D3D12 and opens standalone providers at runtime.
+Both cases keep the original 3.1.6 swapchain with sharpening off.
+Case 10 leaves FG to the game. Case 11 requests the 4.0.2 upgrade.
+
 DIR supplies amd_fidelityfx_loader_dx12.dll, dxgi.dll and ntdll.dll. Case digits select
 our upscaler and our FG respectively. The simulated game always asks for FG.
 Runs use the local fg401/inputs.json fixture, a profile-scoped Wine loader and latest
@@ -38,7 +44,7 @@ def win(path):
     return 'Z:' + str(path.resolve()).replace('/', '\\')
 
 
-def build(exe):
+def build(exe, standalone=False):
     scene = (ROOT / 'experimental/cube/scene.cpp').read_text()
     include = '#include "present.hpp"'
     need(scene.count(include) == 1, 'Cube FG entry changed')
@@ -52,7 +58,8 @@ def build(exe):
                     '-DWF_FSR_SDK_240', '-DWF_FG402_CUBE', '-DWF_FSR412_LITE',
                     '-I', SDK, '-Isrc/runtime', '-Iexperimental/cube', '-Iexperimental/fg402',
                     '-x', 'c++', '-', '-o', exe, '-ld3d12', '-ldxgi', '-ldxguid', '-ld3dcompiler',
-                    '-lpsapi'], input=scene.encode(), cwd=ROOT, check=True)
+                    '-lpsapi', *(['-DWF_CUBE_STANDALONE_316', '-Wl,--delayload,d3d12.dll', '-ldelayimp']
+                                 if standalone else [])], input=scene.encode(), cwd=ROOT, check=True)
 
 
 def check(log, rows, case, fallback, recreate=False, legacy=False, gap=False, sdk_async=False, manual=False):
@@ -119,10 +126,16 @@ def check(log, rows, case, fallback, recreate=False, legacy=False, gap=False, sd
 def stage(root, args, cfg):
     runtime, game = root / 'runtime', root / 'game'
     game.mkdir()
-    build(game / EXE)
+    build(game / EXE, bool(args.standalone_316))
     if args.build_only:
         return
-    subprocess.run(['/bin/cp', '-cR', cfg['runtime'], runtime], check=True)
+    subprocess.run(['/bin/cp', '-cR', args.runtime or cfg['runtime'], runtime], check=True)
+    if args.standalone_316:
+        for name in ('scene_ffx_gamepath.hlsl', 'dxcompiler.dll', 'dxil.dll'):
+            shutil.copyfile(Path(cfg['scene']) / name, game / name)
+        for name in ('amd_fidelityfx_upscaler_dx12.dll', FG):
+            shutil.copyfile(args.standalone_316 / name, game / name)
+        return
     lib = runtime / 'lib/wine'
     ntdll = lib / 'aarch64-windows/ntdll.dll'
     need(ntdll.is_file() and not ntdll.is_symlink() and ntdll.resolve().is_relative_to(root),
@@ -161,6 +174,9 @@ def run(root, args, cfg):
                GRAPHICS_BACKEND='d3dmetal', D3DMETAL_RUNTIME_DIR=cfg['d3dmetal'],
                CROSSARCH_RUNTIME_DIR=cfg['d3dmetal'],
                WINEDLLOVERRIDES='mscoree,mshtml,winedbg.exe,winemenubuilder.exe=')
+    if args.standalone_316:
+        backend = str(root / 'runtime/lib/d3dmetal')
+        env.update(D3DMETAL_RUNTIME_DIR=backend, CROSSARCH_RUNTIME_DIR=backend)
     need(not prefix.exists() and not prefix.is_symlink(), 'expected an unused prefix')
     try:
         for command in (('wineboot.exe', '-i'), ('reg.exe', 'add', rf'HKCU\Software\Wine\AppDefaults\{EXE}',
@@ -169,13 +185,18 @@ def run(root, args, cfg):
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             need(setup.returncode == 0, f'{command[0]} failed ({setup.returncode}): '
                  + setup.stdout[-1200:].decode(errors='replace'))
-        probe = dict(env, WINEDLLPATH=str(root / 'package'),
-                     METAL_FSR4_ORIGINAL_LOADER=win(game / 'original-loader.dll'),
-                     METAL_FSR4_LIBRARY='\\??\\' + win(ROOT / 'release/lib/metal-fsr4.dylib'),
+        probe = dict(env,
                      WF_CUBE_WIDTH='3440', WF_CUBE_HEIGHT='1440', WF_CUBE_RENDER_WIDTH='1720',
                      WF_CUBE_RENDER_HEIGHT='720', WF_CUBE_MENU_AB='1', WF_CUBE_VISIBLE='0',
                      WF_CUBE_FRAMES=str(FRAMES), WF_CUBE_SECONDS='120')
-        probe['WINEDLLOVERRIDES'] += ';amd_fidelityfx_loader_dx12=b;amdxc64,amd_fidelityfx_upscaler_dx12=n'
+        if args.standalone_316:
+            # Exercise the actual Wine package, with no AMD path or load-order overrides.
+            probe.update(WF_CUBE_DIRECT_FG='1', METAL_FSR4_TRACE='1')
+        else:
+            probe.update(WINEDLLPATH=str(root / 'package'),
+                         METAL_FSR4_ORIGINAL_LOADER=win(game / 'original-loader.dll'),
+                         METAL_FSR4_LIBRARY='\\??\\' + win(ROOT / 'release/lib/metal-fsr4.dylib'))
+            probe['WINEDLLOVERRIDES'] += ';amd_fidelityfx_loader_dx12=b;amd_fidelityfx_upscaler_dx12=n'
         if args.direct:
             probe.update(WF_CUBE_DIRECT_FG='1', METAL_FSR4_TRACE='1',
                          METAL_FSR4_ORIGINAL_FG=win(game / 'original-fg.dll'))
@@ -192,13 +213,17 @@ def run(root, args, cfg):
             probe['WF_CUBE_SDK_ASYNC'] = '1'
         if args.null_generation_callback:
             probe['WF_CUBE_NULL_GENERATION_CALLBACK'] = '1'
-        probe['WINEDLLOVERRIDES'] += ';amd_fidelityfx_framegeneration_dx12=' + ('b,n' if args.direct else 'n')
+        if not args.standalone_316:
+            probe['WINEDLLOVERRIDES'] += ';amd_fidelityfx_framegeneration_dx12=' + ('b,n' if args.direct else 'n')
         for case in args.case:
             output = root / case
             output.mkdir()
             options = dict(probe, Enabled_Metal_FSR4=case[0], Enabled_Metal_FG=case[1],
                            WF_CUBE_PROVIDER='fsr4' if case[0] == '1' else 'original31',
                            FSR_LAB_OUTPUT_DIR=win(output))
+            if args.standalone_316 and case == '10':
+                # The launcher omits this switch when the user keeps Game default.
+                del options['Enabled_Metal_FG']
             # The bridge writes diagnostics to stdout while the presentation
             # thread reports frame IDs on stderr. A shared file can interleave
             # even the digits of a single ID under Wine.
@@ -211,7 +236,18 @@ def run(root, args, cfg):
                                             stdout=log, stderr=event_log, timeout=145)
                 text = read_logs()
                 need(result.returncode == 0, f'Cube exited with {result.returncode}')
-                if args.direct:
+                if args.standalone_316:
+                    need(text.count('NATIVE_SWAP version=3.1.6') == 1, 'unexpected swapchain')
+                    need('DLL_NATIVE_READY own_transport=1 scene_callback=0 model=4.1.2' in text,
+                         'missing Metal upscaler')
+                    need(re.findall(r'DLL_NATIVE_FRAME frame=(\d+) gpu_ms=', text) ==
+                         [str(n + 1) for n in range(FRAMES)], 'missing Metal output')
+                if args.standalone_316 and case == '10':
+                    # Check() below also requires a successful original provider
+                    # query and a generated frame for every input frame.
+                    need('FG_FORWARD ready=' not in text and 'FG_NATIVE_BEGIN' not in text,
+                         'upscaler-only mode intercepted game-owned FG')
+                elif args.direct or args.standalone_316:
                     need('FG_FORWARD ready=1 upgrade_requested=' + case[1] in text, 'standalone FG route missing')
                 with (output / 'frames.csv').open() as f:
                     report = check(text, list(csv.DictReader(f)), case, args.omit_metal, args.recreate,
@@ -232,6 +268,8 @@ def run(root, args, cfg):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--candidate', type=Path, help='Directory with the test DLLs')
+    cli.add_argument('--runtime', type=Path, help='Packaged Wine for --standalone-316')
+    cli.add_argument('--standalone-316', type=Path, help='Standalone upscaler and FG DLLs, swapchain 3.1.6')
     cli.add_argument('--ntdll', type=Path, help='Override the private Wine loader under test')
     cli.add_argument('--direct', type=Path, help='Test the standalone game FG DLL entry')
     cli.add_argument('--case', action='append', choices=('00', '10', '01', '11'))
@@ -247,8 +285,16 @@ if __name__ == '__main__':
     if args.camera_gap:
         need(not args.recreate, 'camera loss requires a continuous context')
         args.legacy_camera = True
-    args.case = args.case or ['00', '10', '01', '11']
-    need(args.build_only or args.candidate is not None, 'provide --candidate')
+    if args.standalone_316:
+        need(not (args.candidate or args.ntdll or args.direct or args.omit_metal),
+             'the packaged runtime supplies all adapters')
+        need(args.build_only or args.runtime, 'provide --runtime')
+        args.case = args.case or ['11']
+        need(all(c in ('10', '11') for c in args.case), 'standalone test requires the FSR 4 upscaler')
+    else:
+        need(not args.runtime, 'use --runtime only with --standalone-316')
+        args.case = args.case or ['00', '10', '01', '11']
+        need(args.build_only or args.candidate is not None, 'provide --candidate')
     need(len(set(args.case)) == len(args.case), 'duplicate case')
     config = {} if args.build_only else json.loads((ROOT / '.local/fg401/inputs.json').read_text())
     with tempfile.TemporaryDirectory(dir=None if args.build_only else BUILD, prefix='native-cube-') as name:

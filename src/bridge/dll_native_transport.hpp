@@ -23,13 +23,83 @@ class DllNativeTransport {
  inline static std::mutex ownerMutex;
  inline static DllNativeTransport* owner=nullptr;
  inline static bool sharedQueueObserver=false;
- UINT maxW,maxH;bool initialized=false;
+ UINT maxW,maxH;
+ [[maybe_unused]] UINT renderW,renderH;
+ bool initialized=false;
  ID3D12Device* d;HMODULE module=nullptr;
  using Call=int(WINAPI*)(const wchar_t*,FullMetalArgs*);Call call=nullptr;
  FullMetalArgs args{};ID3D12Resource* inputs[4]{};ID3D12Resource* output=nullptr;
  D3D12_RESOURCE_DESC descriptions[5]{};D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[5]{};UINT64 capacities[5]{};
  std::unique_ptr<DllNativeSplit> split;
- bool persistent=false,mapped=false;
+ bool persistent=false,mapped=false,historyValid=false;
+#ifdef WF_FSR412_PACKED_INPUT
+ bool unsharpened=false,floatColorDepth=false;
+#endif
+ // CopyTextureRegion takes a whole input subresource. Its footprint may
+ // exceed the logical area sampled by Metal. Validate all five spans before
+ // allocating buffers or claiming the shared queue observer.
+ bool planCopies(const LabNativeFramePacket& packet){
+  constexpr UINT64 page=16*1024; // Metal aliases whole host pages on Apple silicon.
+  D3D12_RESOURCE_DESC nextDesc[5]{};
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT nextLayout[5]{};
+  UINT64 nextSize[5]{},total=0;
+  for(unsigned i=0;i<5;++i){
+   if(!packet.resources[i]){
+    if(i!=3)return false;
+    nextLayout[i].Footprint={DXGI_FORMAT_R16_FLOAT,1,1,1,256};
+    nextSize[i]=page;
+   }else{
+    const auto desc=packet.resources[i]->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    UINT rows=0;UINT64 rowBytes=0,required=0;
+    d->GetCopyableFootprints(&desc,0,1,0,&layout,&rows,&rowBytes,&required);
+    const auto& plane=layout.Footprint;
+    if(layout.Offset||plane.Width!=desc.Width||plane.Height!=desc.Height||plane.Depth!=1||
+       rows!=plane.Height||!rowBytes||rowBytes>plane.RowPitch||
+       plane.RowPitch%D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)return false;
+    if(i==1&&rowBytes!=4*desc.Width)return false;
+    if(i==1&&desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS&&plane.Format!=DXGI_FORMAT_R32_TYPELESS)return false;
+    const UINT64 bytes=UINT64(plane.RowPitch)*plane.Height;
+    if(required<bytes-plane.RowPitch+rowBytes||required>bytes||bytes>80ull*1024*1024)return false;
+    nextDesc[i]=desc;nextLayout[i]=layout;
+    nextSize[i]=(bytes+page-1)&~(page-1);
+#ifdef WF_FSR412_PACKED_INPUT
+    // Pinned views must survive a return to the maximum preset and a
+    // switch to half-float color. Depth and motion may be padded to 4x4.
+    if(!output&&i<3&&packet.params.format[1]==DXGI_FORMAT_R32G8X24_TYPELESS){
+     auto largest=desc;
+     if(!i)largest.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+     const UINT w=(renderW+3)&~3u,h=(renderH+3)&~3u;
+     if(largest.Width<w)largest.Width=w;
+     if(largest.Height<h)largest.Height=h;
+     D3D12_PLACED_SUBRESOURCE_FOOTPRINT cap{};
+     d->GetCopyableFootprints(&largest,0,1,0,&cap,nullptr,nullptr,nullptr);
+     const UINT64 span=UINT64(cap.Footprint.RowPitch)*largest.Height;
+     if(!span||span>80ull*1024*1024)return false;
+     if(span>nextSize[i])nextSize[i]=(span+page-1)&~(page-1);
+    }
+#endif
+   }
+   if(output){
+    if(nextSize[i]>capacities[i]||bool(nextDesc[i].Width)!=bool(descriptions[i].Width))return false;
+    // Keep the depth unpacker and exposure layout fixed for this context.
+    if(nextDesc[i].Format!=descriptions[i].Format){
+#ifdef WF_FSR412_PACKED_INPUT
+     if(i!=0||!floatColorDepth||descriptions[1].Format!=DXGI_FORMAT_R32G8X24_TYPELESS)return false;
+#else
+     return false;
+#endif
+    }
+   }
+   total+=nextSize[i];
+  }
+  if(total>192ull*1024*1024)return false;
+  for(unsigned i=0;i<5;++i){
+   descriptions[i]=nextDesc[i];fp[i]=nextLayout[i];
+   if(!output)capacities[i]=nextSize[i];
+  }
+  return true;
+ }
  void mapFrame(){
   if(!mapped){
    try{
@@ -121,6 +191,10 @@ class DllNativeTransport {
   args.params.reserved=wfMapRequest;
 #endif
   int rc=call(path.c_str(),&args);need(rc==0&&args.completed,"native context init");
+#ifdef WF_FSR412_PACKED_INPUT
+  unsharpened=args.params.format[0]==wfLiteUnsharpened;
+  floatColorDepth=args.params.format[1]==wfLiteFloatColorDepth;
+#endif
 #ifdef WF_FSR412_LITE
   persistent=args.params.reserved==wfMapAccepted;
   if(persistent)puts("TRANSFER_MAP lifetime=context");
@@ -139,7 +213,8 @@ class DllNativeTransport {
   return true;
  }
 public:
- DllNativeTransport(ID3D12Device* device,UINT w,UINT h):maxW(w),maxH(h),d(device){}
+ DllNativeTransport(ID3D12Device* device,UINT w,UINT h,UINT rw,UINT rh)
+  :maxW(w),maxH(h),renderW(rw),renderH(rh),d(device){}
  ~DllNativeTransport(){
   std::lock_guard<std::mutex> lock(ownerMutex);
   if(!initialized){if(module)FreeLibrary(module);return;}
@@ -152,16 +227,41 @@ public:
  }
  bool record(ID3D12GraphicsCommandList* list,const LabNativeFramePacket& packet){
   std::lock_guard<std::mutex> lock(ownerMutex);
+  if(!output&&!planCopies(packet))return false;
   if(!initialize())return false;
-  if(split&&split->abandoned)finishPrevious();
+#ifdef WF_FSR412_PACKED_INPUT
+  if(!packet.params.reserved&&!unsharpened)return false;
+  if(packet.params.format[0]==DXGI_FORMAT_R16G16B16A16_FLOAT&&
+     packet.params.format[1]==DXGI_FORMAT_R32G8X24_TYPELESS&&!floatColorDepth)return false;
+#endif
+  if(split&&split->abandoned){historyValid=false;finishPrevious();}
   if(split&&!split->submitted)return false;
   finishPrevious();
-  // First context only; unknown formats/extents were admitted by provider before here.
-  for(unsigned i=0;i<5;++i){if(i!=3&&!packet.resources[i])return false;}
-  if(!output){UINT64 total=0;for(unsigned i=0;i<5;++i){
-   if(i==3&&!packet.resources[i]){capacities[i]=4096;fp[i].Footprint={DXGI_FORMAT_R16_FLOAT,1,1,1,256};inputs[i]=buffer(capacities[i],D3D12_HEAP_TYPE_UPLOAD);void* value=nullptr;D3D12_RANGE noRead{};check(inputs[i]->Map(0,&noRead,&value),"default exposure map");memset(value,0,4096);*static_cast<uint16_t*>(value)=0x3c00;D3D12_RANGE written{0,2};inputs[i]->Unmap(0,&written);total+=4096;continue;}
-   auto desc=packet.resources[i]->GetDesc();UINT64 size=0;descriptions[i]=desc;d->GetCopyableFootprints(&desc,0,1,0,&fp[i],nullptr,nullptr,&size);if(i==1&&desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS)need(fp[i].Footprint.Format==DXGI_FORMAT_R32_TYPELESS,"D32S8 depth-plane footprint");size=UINT64(fp[i].Footprint.RowPitch)*fp[i].Footprint.Height;capacities[i]=(size+4095)&~UINT64(4095);need(capacities[i]&&capacities[i]<=80ull*1024*1024,"transport cap");total+=capacities[i];if(i<4)inputs[i]=buffer(capacities[i],D3D12_HEAP_TYPE_READBACK);else output=buffer(capacities[i],D3D12_HEAP_TYPE_UPLOAD);}need(total<=192ull*1024*1024,"total transport cap");}
-  for(unsigned i=0;i<5;++i){if(i==3&&!packet.resources[i]){if(descriptions[i].Width)return false;continue;}auto desc=packet.resources[i]->GetDesc();if(desc.Width!=descriptions[i].Width||desc.Height!=descriptions[i].Height||desc.Format!=descriptions[i].Format)return false;}
+  if(!output){
+   for(unsigned i=0;i<4;++i){
+    const bool constant=i==3&&!packet.resources[i];
+    inputs[i]=buffer(capacities[i],constant?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_READBACK);
+    if(constant){
+     void* value=nullptr;D3D12_RANGE noRead{};
+     check(inputs[i]->Map(0,&noRead,&value),"default exposure map");
+     memset(value,0,capacities[i]);*static_cast<uint16_t*>(value)=0x3c00;
+     D3D12_RANGE written{0,2};inputs[i]->Unmap(0,&written);
+    }
+   }
+   output=buffer(capacities[4],D3D12_HEAP_TYPE_UPLOAD);
+  }
+  // The preceding submission is complete. Reuse the same pinned
+  // allocations on a preset change only if every new footprint fits.
+  for(unsigned i=0;i<5;++i){
+   const auto desc=packet.resources[i]?packet.resources[i]->GetDesc():D3D12_RESOURCE_DESC{};
+   const auto& old=descriptions[i];
+   if(desc.Width!=old.Width||desc.Height!=old.Height||desc.Format!=old.Format){
+    if(!planCopies(packet))return false;
+    // Logical resizes already set packet.params.reset. A compatible change
+    // of color storage or row padding leaves the same scene history valid.
+    break;
+   }
+  }
   for(unsigned i=0;i<5;++i){retained[i]=packet.resources[i];if(retained[i])retained[i]->AddRef();}
 #ifdef WF_FSR412_TRANSFER_STAMPS
   if(!stamps.heap)stamps.init(d,buffer(24,D3D12_HEAP_TYPE_READBACK));
@@ -175,7 +275,10 @@ public:
 #ifdef WF_FSR412_TRANSFER_STAMPS
    stamps.entered=DllNativeSplit::CpuTimes::now();
 #endif
-   args.op=1;args.frame=frames;args.params=packet.params;mapFrame();
+   args.op=1;args.frame=frames;args.params=packet.params;
+   if(!historyValid)args.params.reset=1;
+   historyValid=false;
+   mapFrame();
 #ifdef WF_FSR412_TRANSFER_STAMPS
    stamps.mapped=DllNativeSplit::CpuTimes::now();
 #endif
@@ -189,6 +292,7 @@ public:
 #ifdef WF_FSR412_TRANSFER_STAMPS
    stamps.unmapped=DllNativeSplit::CpuTimes::now();
 #endif
+   historyValid=true;
    ++frames;printf("DLL_NATIVE_FRAME frame=%u gpu_ms=%.6f\n",frames,args.gpuMs);
   });
 #ifdef WF_FSR412_TRANSFER_STAMPS

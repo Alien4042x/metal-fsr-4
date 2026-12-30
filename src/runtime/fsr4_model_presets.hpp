@@ -17,6 +17,12 @@ inline Fsr4ModelPreset fsr4ModelForSize(unsigned w,unsigned h,unsigned rw,unsign
     for(unsigned i=0;i<5;++i)
         if(matches(w,rw,numerators[i],denominators[i]) && matches(h,rh,numerators[i],denominators[i]))
             return Fsr4ModelPreset(i);
+#ifdef WF_FSR412_PACKED_INPUT
+    // A rounded-up two-thirds scale followed by ceil can add a pixel to
+    // an exactly divisible axis. Restrict this to the fixed Lite output.
+    if(w==3440 && h==1440 && rw==(w*2+2)/3 && rh==h*2/3+1)
+        return Fsr4ModelPreset::Quality;
+#endif
     return Fsr4ModelPreset::Unsupported;
 }
 inline float fsr4Pass0Scale(Fsr4ModelPreset preset) {

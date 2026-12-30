@@ -35,20 +35,19 @@ and AMD Frame Generation 4.0.2. Older upscaler-only downloads lack the
 
 **This build requires 3440 × 1440 output.** Choose Quality, Balanced,
 Performance or Ultra Performance with a fixed render scale. The FSR 4.1.2
-Lite path requires a compatible game input format and a request with
-sharpening enabled. Dynamic resolution and Native AA use the game's
-original provider.
+Lite path accepts compatible inputs with or without sharpening. Dynamic
+resolution and Native AA use the game's original provider.
 
 1. Follow the [installation guide](docs/install.md) to merge `lib/` into a
    compatible Wine runtime with D3DMetal. Keep the system DXGI in place.
 2. Select AMD FSR 4 in the launcher or [start Wine directly](docs/build.md#direct-launch).
 3. Select AMD FSR in the game.
 
-**Frame generation is optional and off by default.** Try it per game. If
-the game has an AMD Frame Generation option, turn it on there too. The
-switch requests AMD FG 4.0.2 where supported. The game may keep its own
-version or run without interpolation. If you see stutter, disable the
-launcher’s FG option and restart the game. You can keep FSR 4 upscaling on.
+**Frame generation is a separate choice.** To keep a game's own AMD FG,
+choose **Game default** for Frame Generation in Hedera and enable FG in the
+game. FSR 4.1.2 upscaling works independently. Choose **AMD Frame Generation**
+to request FG 4.0.2. In games without an FG option, this requires a compatible
+renderer, camera data and a scene captured before the HUD.
 
 ## Choosing the providers
 
@@ -56,6 +55,10 @@ With [patched Wine](patches/SUPPORTED_VERSIONS.md), the matching libraries
 and D3DMetal already configured, start the game directly from a terminal.
 
 ```sh
+# FSR 4.1.2 with the game's own frame generation settings
+Enabled_Metal_FSR4=1 Enabled_Metal_FG=0 wine "/path/to/game.exe"
+
+# FSR 4.1.2 with AMD FG 4.0.2 requested
 Enabled_Metal_FSR4=1 Enabled_Metal_FG=1 wine "/path/to/game.exe"
 ```
 
@@ -97,18 +100,16 @@ adapter with LLVM-MinGW.
 
 ## AMD Frame Generation
 
-The [Wine patch](patches/SUPPORTED_VERSIONS.md) recognizes renderers that
-import D3D12, DXGI and a FidelityFX loader or upscaler together. A separate
-AMD FG import keeps the game’s presentation path. If the game requests its
-own AMD swapchain later, the DXGI adapter yields. Renderers that load
-FidelityFX dynamically may miss the early DXGI hook.
+The [Cube test](experimental/fg402/native_cube.py) verified FG 4.0.2 with
+AMD swapchains 3.1.6 and 3.1.7, including a test that loads the AMD
+libraries at runtime. Games using this path must supply a compatible
+generation callback and current camera data.
+Games that record interpolation themselves keep their original FG.
 
-The game-controlled upgrade needs a compatible generation callback and
-current camera data. The DXGI path also needs a recognized camera buffer
-layout and a clean scene before the HUD. A matching import alone cannot
-guarantee interpolation. The game-controlled upgrade currently requires
-AMD's 3.1.7 swapchain. Loading the two adapters alone does not confirm
-that either effect is running.
+For games without their own FG, the [Wine patch](patches/SUPPORTED_VERSIONS.md)
+can select the adapter when the renderer or an early graphics plugin first
+requests DXGI. This path needs a recognized camera buffer and a clean scene
+before the HUD. It cannot take over an existing DXGI swapchain.
 
 ## License
 

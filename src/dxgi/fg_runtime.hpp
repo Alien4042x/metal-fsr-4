@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include "../runtime/fsr_switches.hpp"
@@ -26,6 +27,41 @@ inline std::wstring d3dmetalDxgiPath()
 }
 
 #ifdef WF_FG_PACKED_ASSETS
+// The provider looks up amdxc64 by basename. Loading a second copy would
+// enable translation on a different instance than the one the provider sees.
+inline std::wstring matrixAdapterPath(const std::wstring& directory)
+{
+    const auto packaged = directory + L"amdxc64.dll";
+    wchar_t system[MAX_PATH];
+    const auto length = GetSystemDirectoryW(system, ARRAYSIZE(system));
+    if (!length || length >= ARRAYSIZE(system)) return packaged;
+    const auto builtin = std::wstring(system, length) + L"\\amdxc64.dll";
+
+    const auto loaded = GetModuleHandleW(L"amdxc64.dll");
+    if (loaded) {
+        wchar_t path[4096];
+        const auto size = GetModuleFileNameW(loaded, path, ARRAYSIZE(path));
+        if (!size || size >= ARRAYSIZE(path)) return {};
+        if (!_wcsicmp(path, packaged.c_str())) return packaged;
+        if (_wcsicmp(path, builtin.c_str()) || !GetProcAddress(loaded, "WfCubeEnableTranslatedFp8")) return {};
+    }
+
+    // Older prefixes have only the packaged adapter. Leave a native driver
+    // in system32 alone, even if it exports the AMD factory entry point.
+    constexpr char signature[] = "Wine builtin DLL";
+    char header[sizeof(IMAGE_DOS_HEADER) + sizeof(signature)];
+    DWORD read = 0;
+    HANDLE file = CreateFileW(builtin.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return loaded ? std::wstring{} : packaged;
+    const bool match = ReadFile(file, header, sizeof(header), &read, nullptr) && read == sizeof(header) &&
+                       !std::memcmp(header, "MZ", 2) &&
+                       !std::memcmp(header + sizeof(IMAGE_DOS_HEADER), signature, sizeof(signature));
+    CloseHandle(file);
+    if (match) return builtin;
+    return loaded ? std::wstring{} : packaged;
+}
+
 inline bool defaultValue(const wchar_t* name, const wchar_t* value)
 {
     SetLastError(ERROR_SUCCESS);
@@ -47,7 +83,7 @@ inline bool packedProfileReady(HMODULE module)
     if (!directory.compare(0, 5, L"unix\\")) directory.replace(0, 5, L"Z:\\");
     else if (!directory.compare(0, 9, L"\\\\?\\unix\\")) directory.replace(0, 9, L"Z:\\");
     if (directory.size() < 3 || directory[1] != L':' || directory[2] != L'\\') return false;
-    const auto adapter = directory + L"amdxc64.dll";
+    const auto adapter = matrixAdapterPath(directory);
     const auto provider = directory + L"amd_fidelityfx_framegeneration_dx12.dll";
     const auto metal = directory + L"metal-fg.dylib";
     for (const auto* file : {&adapter, &provider, &metal}) {

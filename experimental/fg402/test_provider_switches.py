@@ -186,7 +186,7 @@ class ProviderSwitchTests(unittest.TestCase):
         code = '\n'.join(line[1:] for line in patch.splitlines() if line.startswith('+'))
         self.assertNotIn('.exe"', code.casefold())
         self.assertIn('!fg_renderer_imports( fg_imports )', code)
-        start = code.index('static BOOL fg_renderer_imports')
+        start = code.index('struct fg_dependencies')
         end = code.index('static BOOL fg_dxgi_runtime_ready', start)
         probe = r"""
 #include "fsr_switches.hpp"
@@ -194,13 +194,55 @@ class ProviderSwitchTests(unittest.TestCase):
 #include "async_mode.hpp"
 #include <algorithm>
 #include <initializer_list>
+#include <new>
 using BOOL=int;
+using WCHAR=wchar_t;
+using ULONG=unsigned long;
+using ULONG_PTR=uintptr_t;
 #define min(a,b) std::min<DWORD>(a,b)
 #define FALSE 0
+#define __TRY try
+#define __EXCEPT_PAGE_FAULT catch(...)
+#define __ENDTRY
 #define _stricmp strcasecmp
 #define LDR_WINE_INTERNAL 4
+#define LDR_PROCESS_ATTACHED 8
 #define get_rva(ptr,rva) ((ptr)+(rva))
-struct WINE_MODREF { bool system; struct { int Flags; char* DllBase; DWORD SizeOfImage; } ldr; };
+struct UNICODE_STRING { size_t Length=0; LPCWSTR Buffer=nullptr; };
+bool RtlEqualUnicodeString(const UNICODE_STRING* a,const UNICODE_STRING* b,BOOL ignorecase){
+    assert(ignorecase);
+    return a->Length==b->Length && !wcsncasecmp(a->Buffer,b->Buffer,a->Length/sizeof(wchar_t));
+}
+struct WINE_MODREF {
+    bool system;
+    struct {
+        int Flags; char* DllBase; DWORD SizeOfImage;
+        UNICODE_STRING FullDllName{},BaseDllName{};
+    } ldr;
+};
+std::map<std::wstring,WINE_MODREF*> loaded;
+WINE_MODREF* find_basename_module(LPCWSTR name){
+    auto it=loaded.find(name);
+    return it==loaded.end()?nullptr:it->second;
+}
+void locate(WINE_MODREF& module,LPCWSTR file){
+    module.ldr.FullDllName={wcslen(file)*sizeof(wchar_t),file};
+    auto base=wcsrchr(file,L'\\')+1;
+    module.ldr.BaseDllName={wcslen(base)*sizeof(wchar_t),base};
+}
+#define IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT 13
+struct IMAGE_DELAYLOAD_DESCRIPTOR {
+    struct { unsigned AllAttributes=0; } Attributes;
+    unsigned DllNameRVA=0,ModuleHandleRVA=0,ImportAddressTableRVA=0,ImportNameTableRVA=0;
+    unsigned BoundImportAddressTableRVA=0,UnloadInformationTableRVA=0,TimeDateStamp=0;
+};
+char* delayedImage=nullptr;
+ULONG delaySize=2*sizeof(IMAGE_DELAYLOAD_DESCRIPTOR);
+IMAGE_DELAYLOAD_DESCRIPTOR* RtlImageDirectoryEntryToData(char* base,BOOL mapped,int entry,ULONG* size){
+    assert(mapped && entry==IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT);
+    *size=delaySize;
+    return base==delayedImage?reinterpret_cast<IMAGE_DELAYLOAD_DESCRIPTOR*>(base+256):nullptr;
+}
 struct IMAGE_IMPORT_DESCRIPTOR { int Name; };
 struct fg_import_scope {
     const fg_import_scope* parent;
@@ -208,9 +250,9 @@ struct fg_import_scope {
     const IMAGE_IMPORT_DESCRIPTOR* imports;
     int count;
 };
-""" + code[start:end] + r"""
+""" + code[start:end].replace('deps = {0};','deps = {};') + r"""
 struct Imports {
-    char image[512]{};
+    alignas(IMAGE_DELAYLOAD_DESCRIPTOR) char image[512]{};
     WINE_MODREF module{false,{0,image,sizeof(image)}};
     IMAGE_IMPORT_DESCRIPTOR list[12]{};
     fg_import_scope scope{nullptr,&module,list,0};
@@ -250,6 +292,53 @@ int main(){
     game.module.system=false;
     game.list[0].Name=512;
     assert(!fg_renderer_imports(&game.scope));
+    Imports plugin{"dxgi.dll"},loader{},scaler{};
+    locate(plugin.module,L"C:\\Render\\plugin.dll");
+    locate(loader.module,L"C:\\Render\\amd_fidelityfx_loader_dx12.dll");
+    locate(scaler.module,L"c:\\RENDER\\amd_fidelityfx_upscaler_dx12.dll");
+    loader.module.ldr.Flags=scaler.module.ldr.Flags=LDR_WINE_INTERNAL|LDR_PROCESS_ATTACHED;
+    delayedImage=plugin.image;
+    auto delay=new(plugin.image+256) IMAGE_DELAYLOAD_DESCRIPTOR[2]{};
+    delay->Attributes.AllAttributes=1;
+    delay->DllNameRVA=100;
+    delay->ImportAddressTableRVA=200;
+    delay->ImportNameTableRVA=220;
+    strcpy(plugin.image+100,"d3d12.dll");
+    assert(!fg_renderer_imports(&plugin.scope));
+    loaded[L"amd_fidelityfx_loader_dx12.dll"]=&loader.module;
+    assert(!fg_renderer_imports(&plugin.scope));
+    loaded[L"amd_fidelityfx_upscaler_dx12.dll"]=&scaler.module;
+    assert(fg_renderer_imports(&plugin.scope));
+    assert(!fg_renderer_imports(&helper.scope));
+    for(auto name:{L"amd_fidelityfx_framegeneration_dx12.dll",
+                   L"amd_fidelityfx_framegeneration_swapchain_dx12.dll"}){
+        loaded[name]=&native.module;
+        assert(!fg_renderer_imports(&plugin.scope));
+        loaded.erase(name);
+    }
+    for(auto flags:{0,LDR_WINE_INTERNAL,LDR_PROCESS_ATTACHED}){
+        scaler.module.ldr.Flags=flags;
+        assert(!fg_renderer_imports(&plugin.scope));
+    }
+    scaler.module.ldr.Flags=LDR_WINE_INTERNAL|LDR_PROCESS_ATTACHED;
+    locate(plugin.module,L"C:\\Render2\\plugin.dll");
+    assert(!fg_renderer_imports(&plugin.scope));
+    locate(plugin.module,L"C:\\Render\\plugin.dll");
+    plugin.scope.parent=&native.scope;
+    assert(!fg_renderer_imports(&plugin.scope));
+    plugin.scope.parent=nullptr;
+    delaySize--;
+    assert(!fg_renderer_imports(&plugin.scope));
+    delaySize++;
+    assert(fg_renderer_imports(&plugin.scope));
+    delayedImage=up.image;
+    up.scope.parent=nullptr;
+    auto veto=new(up.image+256) IMAGE_DELAYLOAD_DESCRIPTOR[2]{};
+    *veto=*delay;
+    strcpy(up.image+100,"amd_fidelityfx_framegeneration_swapchain_dx12.dll");
+    assert(!fg_renderer_imports(&up.scope));
+    strcpy(up.image+100,"user32.dll");
+    assert(fg_renderer_imports(&up.scope));
     for(auto name:{L"sample.exe",L"renamed.exe",L"helper.exe"}){
         image=name;
         owner=0;assert(fsrSwitches::nativeFrameGeneration());

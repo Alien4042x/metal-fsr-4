@@ -1,48 +1,96 @@
-diff --git a/dlls/amdxc64/Makefile b/dlls/amdxc64/Makefile
+diff --git a/configure b/configure
+index 03fd3e8..8658ba6 100755
+--- a/configure
++++ b/configure
+@@ -1001,6 +1001,7 @@ enable_adsldpc
+ enable_advapi32
+ enable_advpack
+ enable_aero_msstyles
++enable_amdxc64
+ enable_amsi
+ enable_amstream
+ enable_apisetschema
+@@ -22109,6 +22110,7 @@ wine_fn_config_makefile dlls/advapi32/tests enable_tests
+ wine_fn_config_makefile dlls/advpack enable_advpack
+ wine_fn_config_makefile dlls/advpack/tests enable_tests
+ wine_fn_config_makefile dlls/aero.msstyles enable_aero_msstyles
++wine_fn_config_makefile dlls/amdxc64 enable_amdxc64
+ wine_fn_config_makefile dlls/amsi enable_amsi
+ wine_fn_config_makefile dlls/amstream enable_amstream
+ wine_fn_config_makefile dlls/amstream/tests enable_tests
+diff --git a/configure.ac b/configure.ac
+index 6ce55b1..2342d70 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2445,6 +2445,7 @@ WINE_CONFIG_MAKEFILE(dlls/advapi32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/advpack)
+ WINE_CONFIG_MAKEFILE(dlls/advpack/tests)
+ WINE_CONFIG_MAKEFILE(dlls/aero.msstyles)
++WINE_CONFIG_MAKEFILE(dlls/amdxc64)
+ WINE_CONFIG_MAKEFILE(dlls/amsi)
+ WINE_CONFIG_MAKEFILE(dlls/amstream)
+ WINE_CONFIG_MAKEFILE(dlls/amstream/tests)
+diff --git a/dlls/amdxc64/Makefile.in b/dlls/amdxc64/Makefile.in
 new file mode 100644
-index 0000000..b78c84d
+index 0000000..6076c7e
 --- /dev/null
-+++ b/dlls/amdxc64/Makefile
-@@ -0,0 +1,8 @@
++++ b/dlls/amdxc64/Makefile.in
+@@ -0,0 +1,10 @@
 +# SPDX-License-Identifier: GPL-3.0-only
 +# WineForge-Internal: amd-frame-generation.
-+# This private PE is explicitly staged with the FSR add-on.
-+LLVM_MINGW_ROOT ?= $(HOME)/llvm-mingw
-+OUTPUT ?= amdxc64.dll
-+.PHONY: all
-+all:
-+	"$(LLVM_MINGW_ROOT)/bin/x86_64-w64-mingw32-clang++" -std=c++17 -Wall -Wextra -Werror -O2 -static -shared adapter.cpp -o "$(OUTPUT)" -luuid
++MODULE       = amdxc64.dll
++ENABLE_ARCHS = x86_64 aarch64 arm64ec
++IMPORTS      = uuid
++EXTRADLLFLAGS = -Wb,--prefer-native
++adapter_EXTRADEFS = -std=c++17 -fno-exceptions -fno-rtti
++
++SOURCES = \
++	adapter.cpp
 diff --git a/dlls/amdxc64/adapter.cpp b/dlls/amdxc64/adapter.cpp
 new file mode 100644
-index 0000000..cf4ffef
+index 0000000..71c642d
 --- /dev/null
 +++ b/dlls/amdxc64/adapter.cpp
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,20 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// WineForge-Internal: amd-frame-generation.
 +// No driver provider override. The pinned SDK owns the MLFG context.
 +#include <windows.h>
 +#include <unknwn.h>
 +#include <cstdio>
++// Wine uses the spec file. The legacy standalone package exports directly.
++#ifdef __WINESRC__
++#define ADAPTER_EXPORT
++#else
++#define ADAPTER_EXPORT __declspec(dllexport)
++#endif
 +#include "matrix_adapter.hpp"
-+extern "C" __declspec(dllexport) HRESULT __cdecl AmdExtD3DCreateInterface(IUnknown*,REFIID id,void** out){
++extern "C" ADAPTER_EXPORT HRESULT __cdecl AmdExtD3DCreateInterface(IUnknown*,REFIID id,void** out){
 +    if(!out)return E_POINTER;
 +    *out=nullptr;
 +    if(!IsEqualGUID(id,cube402::factoryId))return E_NOINTERFACE;
 +    static cube402::Factory factory;
 +    return factory.QueryInterface(id,out);
 +}
+diff --git a/dlls/amdxc64/amdxc64.spec b/dlls/amdxc64/amdxc64.spec
+new file mode 100644
+index 0000000..dd4b2eb
+--- /dev/null
++++ b/dlls/amdxc64/amdxc64.spec
+@@ -0,0 +1,2 @@
++@ cdecl AmdExtD3DCreateInterface(ptr ptr ptr)
++@ stdcall WfCubeEnableTranslatedFp8()
 diff --git a/dlls/amdxc64/matrix_adapter.hpp b/dlls/amdxc64/matrix_adapter.hpp
 new file mode 100644
-index 0000000..5b360bf
+index 0000000..c0e8949
 --- /dev/null
 +++ b/dlls/amdxc64/matrix_adapter.hpp
 @@ -0,0 +1,86 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +#pragma once
 +#include <atomic>
-+// Private, single-device Cube adapter. The shader cache validates every
-+// translation before enabling these interfaces. No other Wine app sees them.
++// The shader cache validates each translation before enabling the
++// single-device interfaces in this process.
 +// ABI reference: GE-Proton wine-wayland patches 0035, 0036 and 0219.
 +namespace cube402 {
 +inline std::atomic<bool> ready{false};
@@ -50,7 +98,7 @@ index 0000000..5b360bf
 +constexpr GUID deviceId{0xf714e11a,0xb54e,0x4e0f,{0xab,0xc5,0xdf,0x58,0xb1,0x81,0x33,0xd1}};
 +constexpr GUID intrinsicsId{0xba019d53,0xccab,0x4cbd,{0xb5,0x6a,0x72,0x30,0xed,0x43,0x30,0xad}};
 +
-+// Immutable objects with module lifetime, used only while this private DLL is loaded.
++// Immutable objects with module lifetime, used only while this DLL is loaded.
 +template<const GUID& Id> struct Root: IUnknown {
 + HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override {
 +    if(!out)return E_POINTER;
@@ -116,7 +164,7 @@ index 0000000..5b360bf
 + }
 +};
 +}
-+extern "C" __declspec(dllexport) BOOL WINAPI WfCubeEnableTranslatedFp8(){
++extern "C" ADAPTER_EXPORT BOOL WINAPI WfCubeEnableTranslatedFp8(){
 + OSVERSIONINFOW os{};os.dwOSVersionInfoSize=sizeof(os);
 + auto read=reinterpret_cast<LONG(WINAPI*)(OSVERSIONINFOW*)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlGetVersion"));
 + if(!read||read(&os)||os.dwBuildNumber<22000)return FALSE;

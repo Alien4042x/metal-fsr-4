@@ -66,6 +66,21 @@ struct SceneFrameGeneration final : FrameGenerationBridge {
         return rc;
     }
 
+#ifdef WF_CUBE_STANDALONE_316
+    // Act as an older SDK client. This descriptor belongs to the test, not
+    // to the upgrade adapter, which must keep the original swapchain intact.
+    IDXGISwapChain4* wrapSwap(IDXGISwapChain4*& chain, ID3D12CommandQueue* queue) {
+        auto result = FrameGenerationBridge::wrapSwap(chain, queue,
+            FFX_FRAMEGENERATION_SWAPCHAIN_DX12_MAKE_VERSION(3, 1, 6));
+        ffxQueryGetProviderVersion version{};
+        version.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        need(!query(&swapContext, &version.header) && version.versionName &&
+             !strcmp(version.versionName, "3.1.6"), "expected game swapchain 3.1.6");
+        fprintf(stderr, "NATIVE_SWAP version=%s\n", version.versionName);
+        return result;
+    }
+#endif
+
     void init(ID3D12Device* device) {
         ffxCreateContextDescFrameGeneration desc{};
         desc.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
@@ -175,7 +190,7 @@ struct SceneFrameGeneration final : FrameGenerationBridge {
              float jx, float jy, float dt, bool reset, ID3D12Resource* clean = nullptr) {
         need(clean != nullptr, "expected native HUD-less color");
         if (frames == 0) {
-            auto loader = GetModuleHandleW(L"amd_fidelityfx_loader_dx12.dll");
+            auto loader = GetModuleHandleW(SceneFFX::providerDll);
             need(loader && GetProcAddress(loader, "wfFsr4GetContextStatus"), "missing test loader");
         }
         if (frames == 4 && GetEnvironmentVariableW(L"WF_CUBE_RECREATE", nullptr, 0))

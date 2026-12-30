@@ -3,6 +3,13 @@
 #include "fsr4_ffx_status.hpp"
 // WineForge-Internal: fsr-lab/direct-ffx-scene-provider-v1.
 struct SceneFFX {
+#ifdef WF_CUBE_STANDALONE_316
+ static constexpr auto providerDll=L"amd_fidelityfx_upscaler_dx12.dll";
+ static constexpr bool sharpen=false;
+#else
+ static constexpr auto providerDll=L"amd_fidelityfx_loader_dx12.dll";
+ static constexpr bool sharpen=true;
+#endif
  HMODULE module=nullptr;ffxContext context=nullptr;ffxContext dormant=nullptr;
  PfnFfxQuery query=nullptr;PfnFfxDispatch dispatch=nullptr;PfnFfxDestroyContext destroy=nullptr;PfnWfFsr4Status status=nullptr;
  uint64_t selected=0;int32_t phaseCount=0;unsigned frames=0,resets=0,creates=0,destroys=0;float jx=0,jy=0;
@@ -14,7 +21,7 @@ struct SceneFFX {
   frames=0;resets=0;last={};selected=0;label.clear();
   char choice[32]{};need(GetEnvironmentVariableA("WF_CUBE_PROVIDER",choice,32)>0,"explicit provider selection");
   ours=strcmp(choice,"fsr4")==0;need(ours||strcmp(choice,"original31")==0,"known provider selection");
-  module=LoadLibraryExW(L"amd_fidelityfx_loader_dx12.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);need(module!=nullptr,"scene loader");
+  module=LoadLibraryExW(providerDll,nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);need(module!=nullptr,"scene loader");
   query=reinterpret_cast<PfnFfxQuery>(GetProcAddress(module,"ffxQuery"));dispatch=reinterpret_cast<PfnFfxDispatch>(GetProcAddress(module,"ffxDispatch"));
   destroy=reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(module,"ffxDestroyContext"));auto create=reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(module,"ffxCreateContext"));
   status=reinterpret_cast<PfnWfFsr4Status>(GetProcAddress(module,"wfFsr4GetContextStatus"));need(query&&dispatch&&destroy&&create,"FFX exports");
@@ -52,7 +59,7 @@ struct SceneFFX {
   ffxDispatchDescUpscale x{};x.header.type=FFX_API_DISPATCH_DESC_TYPE_UPSCALE;x.commandList=list;
   x.color=ffxApiGetResourceDX12(color);x.depth=ffxApiGetResourceDX12(depth);x.motionVectors=ffxApiGetResourceDX12(motion);x.exposure=ffxApiGetResourceDX12(exposure);
   x.output=ffxApiGetResourceDX12(output,FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);x.renderSize={RW,RH};x.upscaleSize={W,H};x.jitterOffset={jx,jy};x.motionVectorScale={float(RW),float(RH)};
-  x.frameTimeDelta=ms;x.preExposure=1;x.reset=reset;x.cameraNear=.1f;x.cameraFar=100;x.cameraFovAngleVertical=2*atanf(1/1.8f);x.viewSpaceToMetersFactor=1;x.enableSharpening=true;x.sharpness=.7f;
+  x.frameTimeDelta=ms;x.preExposure=1;x.reset=reset;x.cameraNear=.1f;x.cameraFar=100;x.cameraFovAngleVertical=2*atanf(1/1.8f);x.viewSpaceToMetersFactor=1;x.enableSharpening=sharpen;x.sharpness=.7f;
   need(dispatch(&context,&x.header)==0,"FFX scene dispatch");++frames;if(reset)++resets;if(frames==2&&dormant){need(destroy(&dormant,nullptr)==0,"destroy dormant context");dormant=nullptr;puts("DORMANT_CONTEXT_DESTROYED_ACTIVE_SURVIVES");}
   if(ours){need(status(&context,&last)==0,"context telemetry");if(last.backend!=4)printf("UNEXPECTED_FALLBACK reason=%s\n",last.reason);
    need(last.backend==4&&last.fsr4Dispatches==frames&&last.originalDispatches==0,"actual FSR4 every frame");}

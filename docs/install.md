@@ -3,9 +3,9 @@
 This package contains FSR 4.1.2 Lite and AMD Frame Generation 4.0.2 for
 Direct3D 12 games on Apple silicon with D3DMetal. Both effects currently
 require 3440 × 1440 output. For FSR 4.1.2 Lite, use a fixed Quality,
-Balanced, Performance or Ultra Performance preset. The game must request
-sharpening and provide compatible inputs. Dynamic resolution and Native
-AA keep the original upscaler.
+Balanced, Performance or Ultra Performance preset with compatible inputs.
+Sharpening is optional with matching updated libraries. Dynamic resolution
+and Native AA keep the original upscaler.
 
 ## Install
 
@@ -22,11 +22,15 @@ AA keep the original upscaler.
 
 ## Enable
 
-Set the switches before starting the game or its Windows launcher.
+Choose one command before starting the game or its Windows launcher.
 Quit any running client first. Its existing process keeps its earlier
-environment. In a terminal with the configured Wine on your PATH, run
+environment.
 
 ```sh
+# Keep the game's own FG setting, including Off
+Enabled_Metal_FSR4=1 Enabled_Metal_FG=0 wine "/path/to/game.exe"
+
+# Request AMD FG 4.0.2 on compatible games
 Enabled_Metal_FSR4=1 Enabled_Metal_FG=1 wine "/path/to/game.exe"
 ```
 

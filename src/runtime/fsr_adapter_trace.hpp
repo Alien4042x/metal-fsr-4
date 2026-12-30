@@ -79,9 +79,15 @@ static void traceDispatch(ffxContext* c,const ffxDispatchDescHeader* d){
  ReleaseSRWLockExclusive(&traceLock);
 }
 static inline void traceRoute(unsigned backend,unsigned long long fsr4Count,unsigned long long originalCount,const char* reason){
- AcquireSRWLockExclusive(&traceLock);static unsigned routes=0;
- if(traceFile!=INVALID_HANDLE_VALUE&&routes<128){++routes;char line[360];
-  snprintf(line,sizeof(line),"ROUTE backend=%u fsr4_dispatches=%llu original_dispatches=%llu reason=%s\n",backend,fsr4Count,originalCount,reason);traceWrite(line);}
+ AcquireSRWLockExclusive(&traceLock);
+ // Reserve records for preset and provider transitions after the startup burst.
+ static unsigned routes=0,lastBackend=~0u;static unsigned long long lastDispatch=0;
+ const bool changed=backend!=lastBackend||fsr4Count+originalCount==1;
+ if(traceFile!=INVALID_HANDLE_VALUE&&routes<128&&
+    (routes<8||changed||dispatchCount-lastDispatch>=1024)){
+  ++routes;lastDispatch=dispatchCount;char line[384];
+  snprintf(line,sizeof(line),"ROUTE backend=%u fsr4_dispatches=%llu original_dispatches=%llu call=%llu reason=%s\n",backend,fsr4Count,originalCount,dispatchCount,reason);traceWrite(line);}
+ lastBackend=backend;
  ReleaseSRWLockExclusive(&traceLock);
 }
 

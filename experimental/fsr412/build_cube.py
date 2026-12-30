@@ -78,15 +78,17 @@ def embedded_assets(matrix, graph, rcas):
 
 
 def compile_native(binary, graph, src, *, kcd, stamps=False, inline_depth=False, packed_input=False,
-                   embed_matrix=None):
+                   embed_matrix=None, motion_probe=False):
     need(not inline_depth or kcd,'inline depth requires the game-shaped Cube fixture')
     need(not (inline_depth and packed_input),'packed-input fixture has its own depth format')
+    need(not motion_probe or (kcd and packed_input),'motion probe needs the private packed-input fixture')
     command=['xcrun','clang++','-std=c++17','-arch','arm64','-O3','-fobjc-arc',
         '-fvisibility=hidden','-dynamiclib','-Wall','-Wextra','-Werror','-DWF_FSR412_CUBE',
         *(['-DWF_FSR412_KCD'] if kcd else []),
         *(['-DWF_FSR412_TRANSFER_STAMPS'] if stamps else []),
         *(['-DWF_FSR412_INLINE_DEPTH'] if inline_depth else []),
         *(['-DWF_FSR412_PACKED_INPUT'] if packed_input else []),
+        *(['-DWF_FSR412_MOTION_PROBE'] if motion_probe else []),
         f'-DCUBE_GRAPH_SHA="{graph}"',f'-DCUBE_RCAS_SHA="{digest(src)}"',
         ROOT/'src/runtime/fsr4_full_metal_register_final.mm','-framework','Foundation',
         '-framework','Metal','-o',binary]
@@ -103,8 +105,9 @@ def compile_native(binary, graph, src, *, kcd, stamps=False, inline_depth=False,
 
 
 def build(out,kcd=False,stamps=False,sdk240=None,*,packed_input=False,assets=BASE,
-          embed_assets=False,winograd=False,winebuild=None):
+          embed_assets=False,winograd=False,winebuild=None,motion_probe=False):
     out=out.resolve()
+    need(not motion_probe or (kcd and packed_input),'--motion-probe requires --kcd --packed-input')
     if packed_input:
         need(kcd and out not in ((BASE/'kcd').resolve(),(BASE/'cube').resolve()),
              'packed inputs require --kcd and a private --out')
@@ -130,7 +133,7 @@ def build(out,kcd=False,stamps=False,sdk240=None,*,packed_input=False,assets=BAS
         graph=digest((work/'matrix/graph.json').read_bytes())
         binary=work/'native.dylib'
         compile_native(binary, graph, src, kcd=kcd, stamps=stamps, packed_input=packed_input,
-                       embed_matrix=work/'matrix' if embed_assets else None)
+                       embed_matrix=work/'matrix' if embed_assets else None,motion_probe=motion_probe)
         out.mkdir(exist_ok=True)
         if kcd:
             need((assets/'cube/rcas.metal').read_bytes()==src,'RCAS drift')
@@ -152,10 +155,11 @@ if __name__=='__main__':
     parser.add_argument('--transfer-stamps',action='store_true',help='instrument the Cube bridge for --gpu-timeline')
     parser.add_argument('--sdk240',type=Path,help='root of the FSR SDK 2.4.0 headers')
     parser.add_argument('--packed-input',action='store_true',help='build a private game probe supporting packed HDR and D32S8')
+    parser.add_argument('--motion-probe',action='store_true',help='sample depth and motion above screen center in the packed-input fixture')
     parser.add_argument('--embed-assets',action='store_true',help='embed the verified Metal assets in native.dylib')
     parser.add_argument('--winograd',action='store_true',help='build from the optimized Winograd matrix graph')
     parser.add_argument('--winebuild',type=Path,help='path to the target Wine runtime’s winebuild executable')
     args=parser.parse_args()
     build(args.out or BASE/('kcd' if args.kcd else 'cube'),args.kcd,args.transfer_stamps,args.sdk240,
           packed_input=args.packed_input, assets=args.assets, embed_assets=args.embed_assets,
-          winograd=args.winograd, winebuild=args.winebuild)
+          winograd=args.winograd, winebuild=args.winebuild, motion_probe=args.motion_probe)

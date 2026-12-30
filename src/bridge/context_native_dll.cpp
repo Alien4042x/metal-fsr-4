@@ -42,7 +42,9 @@ struct Fsr4D3D12Context::Impl {
  bool resetNeeded=true;
  Impl(ID3D12Device* d,const ffxCreateContextDescUpscale& c):device(d),desc(c){
   if(!d||(c.flags&~supportedFlags)||!c.maxUpscaleSize.width||!c.maxUpscaleSize.height||!c.maxRenderSize.width||!c.maxRenderSize.height||c.maxUpscaleSize.width>3440||c.maxUpscaleSize.height>1440||c.maxRenderSize.width>c.maxUpscaleSize.width||c.maxRenderSize.height>c.maxUpscaleSize.height)throw std::invalid_argument("native full frame context admission");
-  device->AddRef();desc.header.pNext=nullptr;transport=std::make_unique<DllNativeTransport>(device,c.maxUpscaleSize.width,c.maxUpscaleSize.height);
+  device->AddRef();desc.header.pNext=nullptr;
+  transport=std::make_unique<DllNativeTransport>(device,c.maxUpscaleSize.width,c.maxUpscaleSize.height,
+                                                c.maxRenderSize.width,c.maxRenderSize.height);
  }
  ~Impl(){transport.reset();device->Release();}
  bool dispatch(const ffxDispatchDescUpscale& request,std::string& reason){
@@ -82,25 +84,28 @@ struct Fsr4D3D12Context::Impl {
         if(requested[2]!=DXGI_FORMAT_R16G16_FLOAT&&requested[2]!=DXGI_FORMAT_R32G32_FLOAT)return reject("motion copy format");
         if(requested[3]!=DXGI_FORMAT_R16_FLOAT&&requested[3]!=DXGI_FORMAT_R32_FLOAT&&requested[3]!=DXGI_FORMAT_R32G32B32A32_FLOAT)return reject("exposure copy format");
 #ifdef WF_FSR412_PACKED_INPUT
-        const bool packedInput=requested[0]==DXGI_FORMAT_R11G11B10_FLOAT &&
+        const bool floatDepthInput=(requested[0]==DXGI_FORMAT_R11G11B10_FLOAT || requested[0]==DXGI_FORMAT_R16G16B16A16_FLOAT) &&
             requested[1]==DXGI_FORMAT_R32G8X24_TYPELESS && requested[2]==DXGI_FORMAT_R16G16_FLOAT &&
             requested[3]==DXGI_FORMAT_R32G32B32A32_FLOAT;
         const bool standardInput=requested[0]==DXGI_FORMAT_R16G16B16A16_FLOAT &&
             requested[1]==DXGI_FORMAT_R24G8_TYPELESS && requested[2]==DXGI_FORMAT_R16G16_FLOAT &&
             requested[3]==DXGI_FORMAT_R16_FLOAT;
-        if ((!packedInput && !standardInput) || size.width!=3440 || size.height!=1440 ||
+        if ((!floatDepthInput && !standardInput) || size.width!=3440 || size.height!=1440 ||
             !(desc.flags&FFX_UPSCALE_ENABLE_DEPTH_INVERTED) ||
-            (desc.flags&FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) || !request.enableSharpening ||
+            (desc.flags&FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) ||
             fsr4ModelForSize(size.width,size.height,request.renderSize.width,request.renderSize.height)==Fsr4ModelPreset::NativeAA)
             return reject("unsupported FSR 4.1.2 Lite inputs; original provider required");
 #endif
-        // Depth/stencil copies require whole subresources with matching extents.
-        if(requested[1]==DXGI_FORMAT_R24G8_TYPELESS||requested[1]==DXGI_FORMAT_R32G8X24_TYPELESS){const auto d=resources[1]->GetDesc();
-            if(d.Width!=desc.maxRenderSize.width||d.Height!=desc.maxRenderSize.height)return reject("depth copy capacity mismatch");}
+        // maxRenderSize limits the logical viewport. The transport copies the
+        // physical depth plane in full, including any alignment padding.
 
   LabNativeFramePacket packet{};auto& a=packet.params;
   a.width=size.width;a.height=size.height;a.renderWidth=request.renderSize.width;a.renderHeight=request.renderSize.height;
-  a.reset=request.reset||resetNeeded||lastW!=size.width||lastH!=size.height||lastRW!=request.renderSize.width||lastRH!=request.renderSize.height||previousExposure!=request.preExposure;
+  a.reset=request.reset||resetNeeded||lastW!=size.width||lastH!=size.height||lastRW!=request.renderSize.width||lastRH!=request.renderSize.height;
+#ifndef WF_FSR412_LITE
+  // Only Lite compensates the saved history using both pre-exposures.
+  if(previousExposure!=request.preExposure)a.reset=true;
+#endif
   a.inverted=bool(desc.flags&FFX_UPSCALE_ENABLE_DEPTH_INVERTED);a.jittered=bool(desc.flags&FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION);
   a.jx=request.jitterOffset.x;a.jy=request.jitterOffset.y;a.mvx=request.motionVectorScale.x/request.renderSize.width;a.mvy=request.motionVectorScale.y/request.renderSize.height;
   a.cx=(previousJitterX-a.jx)/request.renderSize.width;a.cy=(previousJitterY-a.jy)/request.renderSize.height;a.exposure=request.preExposure;

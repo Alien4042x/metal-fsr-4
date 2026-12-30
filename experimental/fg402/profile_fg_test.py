@@ -33,7 +33,8 @@ EXE = 'renderer-test.exe'
 COUNT = 8
 
 
-def build(exe):
+def build(exe, standalone=False):
+    need(not standalone, 'the packed DXGI fixture needs the SDK loader')
     scene = (ROOT / 'experimental/cube/scene.cpp').read_text()
     scene = fixture.scene(fixture.smoke.kcd_source(scene, (('performance', 1720, 720),)))
     # Keep the fresh-swapchain invariant. Require an actual version match
@@ -117,7 +118,7 @@ def run(root, cfg, cases, automatic=False):
         # A standalone forwarder is installed for bare imports. DXGI must still
         # load the packed SDK DLL by its absolute path, without routing it twice.
         bundled = win(root / 'runtime/lib/wine/fg-4.0.2' / cube.FG).removesuffix('.dll')
-        overrides = (env['WINEDLLOVERRIDES'] + ';amd_fidelityfx_loader_dx12=b;amdxc64,amd_fidelityfx_upscaler_dx12=n'
+        overrides = (env['WINEDLLOVERRIDES'] + ';amd_fidelityfx_loader_dx12=b;amd_fidelityfx_upscaler_dx12=n'
                      + ';' + bundled + '=n;amd_fidelityfx_framegeneration_dx12=b,n')
         for case in cases:
             output = root / case
@@ -166,6 +167,8 @@ if __name__ == '__main__':
     cli.add_argument('--ntdll', type=Path, help='Private Wine loader, defaults to DIR/ntdll.dll')
     cli.add_argument('--case', action='append', choices=('01', '11'))
     cli.add_argument('--build-only', action='store_true')
+    # cube.stage also handles standalone SDK tests with their own runtime.
+    cli.set_defaults(standalone_316=None, runtime=None)
     args = cli.parse_args()
     args.case = args.case or ['01', '11']
     need(len(set(args.case)) == len(args.case), 'duplicate case')
@@ -181,6 +184,8 @@ if __name__ == '__main__':
             game.mkdir()
             build(game / EXE)
             subprocess.run(['/bin/cp', '-cR', args.automatic_runtime.resolve(strict=True), work / 'runtime'], check=True)
+            if (work / 'runtime/lib/d3dmetal').is_dir():
+                config['d3dmetal'] = str(work / 'runtime/lib/d3dmetal')
             for name in ('scene_ffx_gamepath.hlsl', 'amd_fidelityfx_upscaler_dx12.dll', 'dxcompiler.dll', 'dxil.dll'):
                 shutil.copyfile(Path(config['scene']) / name, game / name)
             for name in (cube.LOADER, cube.FG):

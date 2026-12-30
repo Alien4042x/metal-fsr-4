@@ -68,7 +68,9 @@ std::mutex routesMutex;
 std::map<ffxContext,std::vector<std::unique_ptr<PresentRoute>>> routes;
 ffxReturnCode_t present(ffxCallbackDescFrameGenerationPresent* p,void* user){
     auto& route=*static_cast<PresentRoute*>(user);unsigned n=++route.calls;
-    if(p&&(n<=8||n%120==0)){
+    // Sample adjacent callbacks so an alternating generated/original pair
+    // remains visible after startup, regardless of which one comes first.
+    if(p&&(n<=8||n%120<2)){
         fprintf(stderr,"FG_FORWARD_PRESENT context=%p call=%u frame=%llu generated=%u command=%p\n",route.context,n,(unsigned long long)p->frameID,unsigned(p->isGeneratedFrame),p->commandList);
         resource("callback_color",p->currentBackBuffer);resource("callback_ui",p->currentUI);resource("callback_output",p->outputSwapChainBuffer);
     }
