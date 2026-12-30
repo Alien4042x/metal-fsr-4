@@ -29,10 +29,12 @@ struct DllNativeSplit {
  // Game-owned FG records against a private list first. Attach the validated
  // graph at the exact SDK dispatch point, retaining any earlier game work.
  ID3D12GraphicsCommandList* privateHead=nullptr;
- void attachValidated(ID3D12GraphicsCommandList* sdk){
+ Microsoft::WRL::ComPtr<ID3D12CommandAllocator> privateAllocator;
+ void attachValidated(ID3D12GraphicsCommandList* sdk,bool* discardable=nullptr){
   need(current==this && !privateHead && !submitted && sdk && sdk!=head &&
        *reinterpret_cast<void***>(sdk)==originalList && sdk->GetType()==head->GetType(),
        "SDK list identity");
+  if(discardable)*discardable=false; // Close is the first SDK mutation.
   check(sdk->Close(),"SDK pre-generation close");
   *reinterpret_cast<void***>(head)=originalList;
   privateHead=head;
@@ -47,7 +49,18 @@ struct DllNativeSplit {
  TailSubmitted tailSubmitted=nullptr;
  void** originalList;void** originalQueue;
  std::array<void*,81> listTable{};std::array<void*,19> queueTable{};
- std::function<void()> native;bool submitted=false,completed=false,abandoned=false;volatile LONG nativeCalls=0;
+ std::function<void()> native;
+#ifdef WF_FSR412_PACKED_INPUT
+ // A different queue may be inspecting the tracked recording when the
+ // rendering thread retires it. Only hold the registry lock for lookup.
+ inline static std::mutex registry;
+ std::mutex submitting;
+ std::atomic<bool> submitted{false},abandoned{false};
+ bool submissionFailed=false,completionUnsignaled=false;
+#else
+ bool submitted=false,abandoned=false;
+#endif
+ bool completed=false;volatile LONG nativeCalls=0;
  unsigned long long seen[2]{};
  // WineForge-Internal: fsr4/continuation-hudless-capture-v1.
  struct ColorState {ID3D12Resource* resource;D3D12_RESOURCE_STATES state;};
@@ -110,14 +123,25 @@ struct DllNativeSplit {
  void note(unsigned slot,const char* name){traceOperation(slot,name);auto bit=1ull<<(slot%64);if(!(seen[slot/64]&bit)){seen[slot/64]|=bit;printf("CONTINUATION_API slot=%u name=%s\n",slot,name);fflush(stdout);}}
  static HRESULT STDMETHODCALLTYPE forwardClose(ID3D12GraphicsCommandList7 *This){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(9,"Close");s.captureBeforeClose();return s.tail->Close();}
  static HRESULT STDMETHODCALLTYPE forwardReset(ID3D12GraphicsCommandList7 *This, ID3D12CommandAllocator *allocator, ID3D12PipelineState *initial_state){
+#ifdef WF_FSR412_PACKED_INPUT
+  std::unique_lock<std::mutex> registryLock(registry);
+  if(!current || current->head!=This)return E_FAIL;
+#endif
   auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(10,"Reset");need(!s.submitted,"submitted split reset");
   // A provider may abandon a generated frame while changing quality mode and
   // immediately reuse the same command-list object. Restore the real vtable
   // before forwarding Reset; the owner releases the discarded continuation
   // when its next callback observes `abandoned`.
-  *reinterpret_cast<void***>(s.head)=s.originalList;s.abandoned=true;current=nullptr;
+  auto* head=s.head;
+  head->AddRef();
+  *reinterpret_cast<void***>(head)=s.originalList;s.abandoned=true;current=nullptr;
+#ifdef WF_FSR412_PACKED_INPUT
+  registryLock.unlock();
+#endif
   puts("BRIDGE abandoned unsubmitted recording on command-list reset");
-  return s.head->Reset(allocator,initial_state);
+  const auto hr=head->Reset(allocator,initial_state);
+  head->Release();
+  return hr;
  }
  static void STDMETHODCALLTYPE forwardClearState(ID3D12GraphicsCommandList7 *This, ID3D12PipelineState *pipeline_state){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(11,"ClearState");s.tail->ClearState(pipeline_state);}
  static void STDMETHODCALLTYPE forwardDrawInstanced(ID3D12GraphicsCommandList7 *This, UINT vertex_count_per_instance, UINT instance_count, UINT start_vertex_location, UINT start_instance_location){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(12,"DrawInstanced");if((!s.fullViewport||!s.fullScissor)&&s.sceneDrawn)s.captureAtFirstUi(s.boundRtvValid?s.boundRtv:D3D12_CPU_DESCRIPTOR_HANDLE{});s.tail->DrawInstanced(vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location);if(s.fullViewport&&s.fullScissor)s.sceneDrawn=true;}
@@ -199,7 +223,6 @@ struct DllNativeSplit {
  static void STDMETHODCALLTYPE forwardBarrier(ID3D12GraphicsCommandList7 *This, UINT32 barrier_groups_count, const D3D12_BARRIER_GROUP *barrier_groups){auto& s=lookup(reinterpret_cast<ID3D12GraphicsCommandList*>(This));s.note(80,"Barrier");ID3D12GraphicsCommandList7* extended=nullptr;check(s.tail->QueryInterface(IID_PPV_ARGS(&extended)),"continuation interface 7: Barrier");extended->Barrier(barrier_groups_count, barrier_groups);extended->Release();}
  using Execute=void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*,UINT,ID3D12CommandList*const*);
  inline static Execute queueOriginal=nullptr;
- [[noreturn]] static void unsupported(){puts("FAIL unsupported continuation API");ExitProcess(71);}
  static HRESULT STDMETHODCALLTYPE close(ID3D12GraphicsCommandList* list){need(current&&list==current->head,"split close identity");return current->tail->Close();}
  static void STDMETHODCALLTYPE copyBuffer(ID3D12GraphicsCommandList* list,ID3D12Resource* dst,UINT64 off,ID3D12Resource* src,UINT64 srcOff,UINT64 bytes){
   need(current&&list==current->head,"split copy identity");current->tail->CopyBufferRegion(dst,off,src,srcOff,bytes);
@@ -212,24 +235,78 @@ struct DllNativeSplit {
  }
  // WineForge-Internal: fsr-lab/submission-exception-boundary-v1.
  static void STDMETHODCALLTYPE execute(ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists) noexcept {
-  try{executeImpl(q,n,lists);}catch(const std::exception& e){
+  try{executeImpl(q,n,lists);return;}catch(const std::exception& e){
    fprintf(stderr,"FAIL BRIDGE_SUBMIT reason=%s queue=%p count=%u\n",e.what(),static_cast<void*>(q),n);
-   fflush(stderr);fflush(stdout);ExitProcess(86);
-  }catch(...){fprintf(stderr,"FAIL BRIDGE_SUBMIT unknown exception count=%u\n",n);fflush(stderr);ExitProcess(86);}
+   fflush(stderr);fflush(stdout);
+  }catch(...){fprintf(stderr,"FAIL BRIDGE_SUBMIT unknown exception count=%u\n",n);fflush(stderr);}
+#ifndef WF_FSR412_PACKED_INPUT
+  // The separate FG transport does not implement Lite's recovery policy.
+  ExitProcess(86);
+#endif
  }
  static void executeImpl(ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists){
-  if(!current){queueOriginal(q,n,lists);return;}
-  auto& s=*current;bool matched=false;for(UINT i=0;i<n;++i)matched|=lists[i]==s.head;
-  if(!matched){queueOriginal(q,n,lists);return;}
-  need(!s.submitted,"tracked list submitted once");UINT index=0;while(index<n&&lists[index]!=s.head)++index;need(index<n,"matched index");for(UINT j=index+1;j<n;++j)need(lists[j]!=s.head,"no duplicate tracked list");s.queue=q;q->AddRef();s.submitted=true;
+#ifdef WF_FSR412_PACKED_INPUT
+  std::unique_lock<std::mutex> registryLock(registry);
+#endif
+  bool matched=false;
+  if(current)for(UINT i=0;i<n;++i)matched|=lists[i]==current->head;
+  auto original=queueOriginal;
+  if(!matched){
+#ifdef WF_FSR412_PACKED_INPUT
+   registryLock.unlock();
+#endif
+   original(q,n,lists);return;
+  }
+  auto& s=*current;
+  need(!s.submitted,"tracked list submitted once");
+  UINT index=0;
+  while(index<n&&lists[index]!=s.head)++index;
+  need(index<n,"matched index");
+  for(UINT j=index+1;j<n;++j)need(lists[j]!=s.head,"no duplicate tracked list");
+#ifdef WF_FSR412_PACKED_INPUT
+  std::lock_guard<std::mutex> submission(s.submitting);
+  current=nullptr;
+  registryLock.unlock();
+#endif
+  s.queue=q;q->AddRef();s.submitted=true;
 
   // Restore physical head interface before giving it to the translation backend.
   *reinterpret_cast<void***>(s.head)=s.originalList;
-  auto original=queueOriginal;auto t0=CpuTimes::enabled()?CpuTimes::now():0;original(q,index+1,lists);
+  auto t0=CpuTimes::enabled()?CpuTimes::now():0;original(q,index+1,lists);
 #if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
   if(s.privateHead){ID3D12CommandList* prefix[]={s.privateHead};original(q,1,prefix);}
 #endif
   auto t1=t0?CpuTimes::now():0;
+#ifdef WF_FSR412_PACKED_INPUT
+  auto t2=t1,t3=t1;
+  bool retriedInput=false;
+  s.submissionFailed=!wfLiteRecovery::submit([&]{
+   // The input commands are already queued. Retry only the marker once
+   // on a live device, never the work. Still retire this adapter afterwards.
+   auto hr=q->Signal(s.fence,1);
+   if(FAILED(hr) && SUCCEEDED(s.device->GetDeviceRemovedReason())){
+    retriedInput=true;
+    hr=q->Signal(s.fence,1);
+   }
+   check(hr,"bridge upstream signal");
+   HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+   if(!event)return false;
+   const auto registered=s.fence->SetEventOnCompletion(1,event);
+   const auto wait=SUCCEEDED(registered)?WaitForSingleObject(event,10000):WAIT_FAILED;
+   CloseHandle(event);
+   return wait==WAIT_OBJECT_0 && s.fence->GetCompletedValue()==1;
+  },[&]{
+   t2=t0?CpuTimes::now():0;
+   s.native();InterlockedIncrement(&s.nativeCalls);
+  },[&]{
+   t3=t0?CpuTimes::now():0;
+   ID3D12CommandList* continuation[]={s.tail};original(q,1,continuation);
+  },[&]{
+   s.completionUnsignaled=FAILED(q->Signal(s.fence,2));
+   return !s.completionUnsignaled;
+  }) || retriedInput;
+  if(s.submissionFailed)fprintf(stderr,"FAIL BRIDGE_SUBMIT continuation sent, next=original\n");
+#else
   check(q->Signal(s.fence,1),"bridge upstream signal");
   HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);need(event!=nullptr,"bridge event");
    check(s.fence->SetEventOnCompletion(1,event),"bridge upstream event");DWORD wait=WaitForSingleObject(event,10000);CloseHandle(event);
@@ -241,7 +318,10 @@ struct DllNativeSplit {
     // head copy keeps the presented frame clean; FSR upscale frames may show a
     // stale texture for this pathological frame only.
     puts("BRIDGE_UPSTREAM_TIMEOUT orphaning split (native and tail skipped)");
-    s.abandoned=true;if(current==&s)current=nullptr;
+    s.abandoned=true;
+#ifndef WF_FSR412_PACKED_INPUT
+    if(current==&s)current=nullptr;
+#endif
     if(index+1<n)original(q,n-index-1,lists+index+1);
     return;
    }
@@ -249,13 +329,20 @@ struct DllNativeSplit {
    puts("BRIDGE upstream GPU complete before native");s.native();InterlockedIncrement(&s.nativeCalls);
   auto t3=t0?CpuTimes::now():0;
   ID3D12CommandList* continuation[]={s.tail};original(q,1,continuation);check(q->Signal(s.fence,2),"bridge completion fence");
+#endif
   if(s.tailSubmitted)s.tailSubmitted(q,s.head,s.tail);
-  puts("BRIDGE native complete before continuation submission");if(index+1<n)original(q,n-index-1,lists+index+1);
+#ifdef WF_FSR412_PACKED_INPUT
+  if(!s.submissionFailed)
+#endif
+   puts("BRIDGE native complete before continuation submission");
+  if(index+1<n)original(q,n-index-1,lists+index+1);
   // WineForge-Internal: fsr-lab/detach-completed-list-generation-v1.
   // Only this recording belongs to the insertion. Caller may reset/reuse the
   // physical list before the next FFX dispatch releases our completion resources.
   if(t0){auto t4=CpuTimes::now();s.cpuTimes.upstreamSubmit=CpuTimes::ms(t1-t0);s.cpuTimes.upstreamWait=CpuTimes::ms(t2-t1);s.cpuTimes.nativeTotal=CpuTimes::ms(t3-t2);s.cpuTimes.downstreamSubmit=CpuTimes::ms(t4-t3);}
+#ifndef WF_FSR412_PACKED_INPUT
   if(current==&s)current=nullptr;
+#endif
   puts("BRIDGE detached submitted recording; caller list reusable");
  }
  DllNativeSplit(ID3D12Device* d,ID3D12GraphicsCommandList* list,std::function<void()> callback,bool uiCaptureAllowed=true):device(d),head(list),native(callback){
@@ -353,7 +440,13 @@ struct DllNativeSplit {
   listTable[79]=reinterpret_cast<void*>(&forwardDispatchMesh);
   listTable[80]=reinterpret_cast<void*>(&forwardBarrier);
 
-  head->AddRef();current=this;*reinterpret_cast<void***>(head)=listTable.data();
+  head->AddRef();
+  {
+#ifdef WF_FSR412_PACKED_INPUT
+   std::lock_guard<std::mutex> registryLock(registry);
+#endif
+   current=this;*reinterpret_cast<void***>(head)=listTable.data();
+  }
   if(uiCaptureAllowed){
    using Trace=void(WINAPI*)(ID3D12GraphicsCommandList*,ID3D12GraphicsCommandList*);
    static auto trace=[]()->Trace{
@@ -377,8 +470,9 @@ struct DllNativeSplit {
   auto start=CpuTimes::enabled()?CpuTimes::now():0;
   if(fence->GetCompletedValue()<value){
    HANDLE e=CreateEventW(nullptr,FALSE,FALSE,nullptr);need(e!=nullptr,"completion event");
-   check(fence->SetEventOnCompletion(value,e),"completion event registration");
-   DWORD w=WaitForSingleObject(e,10000);CloseHandle(e);
+   const auto registered=fence->SetEventOnCompletion(value,e);
+   DWORD w=SUCCEEDED(registered)?WaitForSingleObject(e,10000):WAIT_FAILED;CloseHandle(e);
+   check(registered,"completion event registration");
    if(w!=WAIT_OBJECT_0){puts("BRIDGE_COMPLETION_TIMEOUT orphaning split (was ExitProcess(83))");return;}
   }
   need(submitted&&nativeCalls==1,"one successful native insertion");

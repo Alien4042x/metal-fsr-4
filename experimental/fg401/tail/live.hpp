@@ -28,6 +28,7 @@ struct TailTrial {
     Query query=nullptr;
     WineUnixDispatch call=nullptr;
     uint64_t handles[2]{};
+    bool graphLoaded=false;
     tail401::Args args{};
     unsigned char constants[tail401::count][tail401::constantSize]{};
     std::vector<Frame> frames;
@@ -72,10 +73,33 @@ struct TailTrial {
         args.version=tail401::bridgeVersion;
         args.mode=variant;
         args.length=sizeof(args);
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+        args.schedule={};
+#endif
         args.size=tail401::transfer;
         args.constants=uintptr_t(constants);
         invoke(0);
+        graphLoaded=true;
     }
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE) && defined(WF_FG401_GAME)
+    // Only after the provider and all of its queue work have drained. The
+    // FgCapture176 observers are pinned and keep their original addresses.
+    void releaseGraph(){
+        need(!pending.load()&&!split,"live FG recording at teardown");
+        if(graphLoaded){invoke(2);graphLoaded=false;}
+        if(mappedRead)views.direct->Unmap(0,nullptr);
+        mappedRead=mappedWrite=nullptr;
+        firstWeights={};
+        {
+            std::lock_guard<std::mutex> lock(views.guard);
+            views.views.clear();views.uploads.clear();views.direct.Reset();
+        }
+        if(handles[0])
+            need(!query(GetCurrentProcess(),&handles[0],1004,nullptr,0,nullptr),"close Metal library");
+        handles[0]=handles[1]=0;
+        sequence=current=0;
+    }
+#endif
     void init(ID3D12Device* d,const char* mode,bool capture,bool deferredNative=false) {
         for (unsigned i=0;i<tail401::Modes;i++) if (!strcmp(mode,tail401::names[i])) variant=i;
         need(!active && variant<tail401::Modes,"tail mode");
@@ -320,10 +344,23 @@ struct TailTrial {
             if (!prefix && (p<tail401::first || p>tail401::last)) return FgGroupList::Dispatch(x,y,z);
             const auto first=prefix?tail401::earlyFirst:tail401::first;
             const auto last=prefix?tail401::earlyLast:tail401::last;
-            const auto grid=tail401::grid(p);
             Slice scratch,initializer,cb;
-            need(x==grid.x && y==grid.y && z==grid.z &&
-                 frame.intercepted==p-first+(prefix?0:tail401::earlyCount),"tail grid or order");
+            need(frame.intercepted==p-first+(prefix?0:tail401::earlyCount),"tail order");
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+            const tail401::Grid observed{x,y,z};
+            need(tail401::validDispatch(p,observed),"FG dispatch outside 4K model");
+            auto& saved=owner.args.schedule.groups[p];
+            // Both segments are recorded before the first Metal invocation.
+            // A prepared command buffer cannot be reused for a different grid.
+            if (!owner.current) {
+                saved=observed;
+                if (p==tail401::last)
+                    need(owner.args.schedule.valid(),"inconsistent FG dispatch schedule");
+            } else need(x==saved.x && y==saved.y && z==saved.z,"FG dispatch changed within context");
+#else
+            const auto grid=tail401::grid(p);
+            need(x==grid.x && y==grid.y && z==grid.z,"tail grid");
+#endif
             const bool replace=prefix?(owner.dual() && p>=tail401::beginEarly(owner.variant) && p<=tail401::endEarly(owner.variant)):
                                       (owner.metal && p>=tail401::start(owner.variant));
             if (tail401::prefetch(p)) {
@@ -354,12 +391,20 @@ struct TailTrial {
             if (snapshot && !owner.metal && p==92)
                 FgCapture176::read(cmd,initializer,owner.weights,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (replace || snapshot) {
+                need(cb.bytes==tail401::constantSize,"unexpected tensor constant size");
                 void* ptr=nullptr;
                 D3D12_RANGE range{SIZE_T(cb.offset),SIZE_T(cb.offset+cb.bytes)},none{};
                 check(cb.buffer->Map(0,&range,&ptr),"constant map");
                 auto dst=prefix?owner.earlyConstants[p-first]:owner.constants[p-first];
                 memcpy(dst,static_cast<const unsigned char*>(ptr)+cb.offset,cb.bytes);
                 cb.buffer->Unmap(0,&none);
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+                if (const auto slot=tail401::sizeSlot(p)) {
+                    uint32_t size[2];
+                    memcpy(size,dst+16*slot,sizeof(size));
+                    need(tail401::matchesTensor(p,observed,size[0],size[1]),"FG tensor/dispatch mismatch");
+                }
+#endif
                 if (snapshot) {
                     char sha[65]{};
                     need(metalFgShaderCache::sha256(dst,cb.bytes,sha),"constant digest");

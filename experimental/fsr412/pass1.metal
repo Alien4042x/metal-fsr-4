@@ -35,6 +35,9 @@ inline half2 requantize(float2 values) {
 }
 
 kernel void fsr4_model_v07_fp8_no_scale_pass1(device char2* ScratchBuffer [[buffer(0)]], constant int2* InitializerBuffer [[buffer(1)]],
+#if WINOGRAD
+    constant uint4* extents [[buffer(2)]],
+#endif
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
     // M4 Pro coordinates as in experimental/mlx-fragment-store/block.metal.
@@ -48,7 +51,7 @@ kernel void fsr4_model_v07_fp8_no_scale_pass1(device char2* ScratchBuffer [[buff
     constant int2* bias = InitializerBuffer + col / 2;
 
 #if WINOGRAD
-    WinogradQuad quad = winograd16<15376, true, false>(ScratchBuffer + origin / 2, filters, x, y, lane);
+    WinogradQuad quad = winograd16<15376, true, true>(ScratchBuffer + origin / 2, filters, x, y, lane, extents[0].xy);
     thread auto& center = quad.center;
 #else
     // Fused signed dot products. Even 144 * 128 * 128 plus the largest

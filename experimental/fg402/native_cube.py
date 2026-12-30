@@ -2,6 +2,7 @@
 """Exercise the game-owned AMD swapchain in an isolated Wine prefix on macOS.
 
 python3 experimental/fg402/native_cube.py --candidate DIR --case 01 --case 11
+python3 experimental/fg402/native_cube.py --candidate DIR --case 01 --size 2560x1440
 
 For a packaged Wine with automatic DLL selection and a local game SDK pair:
 python3 experimental/fg402/native_cube.py --runtime WINE --standalone-316 PROVIDERS --case 10 --case 11
@@ -9,7 +10,9 @@ This variant delay-loads D3D12 and opens standalone providers at runtime.
 Both cases keep the original 3.1.6 swapchain with sharpening off.
 Case 10 leaves FG to the game. Case 11 requests the 4.0.2 upgrade.
 
-DIR supplies amd_fidelityfx_loader_dx12.dll, dxgi.dll and ntdll.dll. Case digits select
+DIR supplies amd_fidelityfx_loader_dx12.dll, dxgi.dll and ntdll.dll. Optional
+metal-fg.dylib and metal-fsr4.dylib in DIR take precedence over release copies.
+Use --runtime to select the Wine tree cloned for this run. Case digits select
 our upscaler and our FG respectively. The simulated game always asks for FG.
 Runs use the local fg401/inputs.json fixture, a profile-scoped Wine loader and latest
 package assets. --build-only needs just the SDK headers and LLVM-MinGW.
@@ -18,6 +21,7 @@ stays on the original provider even when FG 4.0.2 is requested.
 """
 import argparse
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +37,8 @@ LOADER = 'amd_fidelityfx_loader_dx12.dll'
 FG = 'amd_fidelityfx_framegeneration_dx12.dll'
 EXE = 'native-cube.exe'
 FRAMES = 8
+DEFAULT_SIZE = (3440, 1440)
+MAX_SIZE = (3840, 2160)
 
 
 def need(ok, what):
@@ -44,6 +50,35 @@ def win(path):
     return 'Z:' + str(path.resolve()).replace('/', '\\')
 
 
+def dimensions(value):
+    if not re.fullmatch(r'[1-9][0-9]{0,3}x[1-9][0-9]{0,3}', value):
+        raise argparse.ArgumentTypeError('expected WIDTHxHEIGHT in pixels')
+    return tuple(map(int, value.split('x')))
+
+
+def sizes(size, render_size):
+    width, height = size
+    need(32 <= width <= MAX_SIZE[0] and 24 <= height <= MAX_SIZE[1],
+         'output must be between 32x24 and 3840x2160')
+    rw, rh = render_size or (width // 2, height // 2)
+    need(1 <= rw <= width and 1 <= rh <= height, 'render size must fit the output')
+    return dict(WF_CUBE_WIDTH=str(width), WF_CUBE_HEIGHT=str(height),
+                WF_CUBE_RENDER_WIDTH=str(rw), WF_CUBE_RENDER_HEIGHT=str(rh))
+
+
+def outside_fg_model(dimensions):
+    width, height = (int(dimensions['WF_CUBE_' + key]) for key in ('WIDTH', 'HEIGHT'))
+    return not (1280 <= width <= 3840 and 720 <= height <= 2160 and width % 2 == height % 2 == 0)
+
+
+def check_sizes(log, dimensions):
+    output = dimensions['WF_CUBE_WIDTH'] + 'x' + dimensions['WF_CUBE_HEIGHT']
+    render = dimensions['WF_CUBE_RENDER_WIDTH'] + 'x' + dimensions['WF_CUBE_RENDER_HEIGHT']
+    actual = re.findall(r'READY direct_ffx_cube output=(\d+x\d+) render=(\d+x\d+) ', log)
+    need(actual == [(output, render)], f'expected output={output} render={render}, got {actual}')
+    return dict(output=output, render=render)
+
+
 def build(exe, standalone=False):
     scene = (ROOT / 'experimental/cube/scene.cpp').read_text()
     include = '#include "present.hpp"'
@@ -53,6 +88,11 @@ def build(exe, standalone=False):
     limit = 'option("WF_CUBE_SECONDS",20,1,60)'
     need(scene.count(limit) == 1, 'Cube time limit changed')
     scene = scene.replace(limit, 'option("WF_CUBE_SECONDS",20,1,120)')
+    # Allow UHD in this fixture without changing other Cube tests.
+    for axis, bounds, old, new in zip(('WIDTH', 'HEIGHT'), ('128,32', '96,24'), DEFAULT_SIZE, MAX_SIZE):
+        limit = f'option("WF_CUBE_{axis}",{bounds},{old})'
+        need(scene.count(limit) == 1, f'Cube {axis} limit changed')
+        scene = scene.replace(limit, f'option("WF_CUBE_{axis}",{bounds},{new})')
     cxx = os.environ.get('MINGW_CXX', str(Path.home() / 'llvm-mingw/bin/x86_64-w64-mingw32-clang++'))
     subprocess.run([cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-municode',
                     '-DWF_FSR_SDK_240', '-DWF_FG402_CUBE', '-DWF_FSR412_LITE',
@@ -123,13 +163,29 @@ def check(log, rows, case, fallback, recreate=False, legacy=False, gap=False, sd
     return report
 
 
+def stage_library(candidate, fallback, target):
+    source = candidate / target.name
+    try:
+        source.lstat()
+    except FileNotFoundError:
+        source = fallback / target.name
+    need(source.is_file() and source.stat().st_size, f'empty or invalid library: {source}')
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    shutil.copyfile(source, target)
+    need(hashlib.sha256(target.read_bytes()).hexdigest() == digest, f'library copy mismatch: {source}')
+    return dict(source=str(source.resolve()), sha256=digest)
+
+
 def stage(root, args, cfg):
     runtime, game = root / 'runtime', root / 'game'
     game.mkdir()
     build(game / EXE, bool(args.standalone_316))
     if args.build_only:
         return
-    subprocess.run(['/bin/cp', '-cR', args.runtime or cfg['runtime'], runtime], check=True)
+    source = Path(args.runtime or cfg['runtime']).resolve(strict=True)
+    need(not root.is_relative_to(source) and not runtime.exists() and not runtime.is_symlink() and
+         all((source / 'bin' / name).is_file() for name in ('wine', 'wineserver')), 'expected a Wine root')
+    subprocess.run(['/bin/cp', '-cR', source, runtime], check=True)
     if args.standalone_316:
         for name in ('scene_ffx_gamepath.hlsl', 'dxcompiler.dll', 'dxil.dll'):
             shutil.copyfile(Path(cfg['scene']) / name, game / name)
@@ -138,16 +194,31 @@ def stage(root, args, cfg):
         return
     lib = runtime / 'lib/wine'
     ntdll = lib / 'aarch64-windows/ntdll.dll'
-    need(ntdll.is_file() and not ntdll.is_symlink() and ntdll.resolve().is_relative_to(root),
+    need(ntdll.is_file() and ntdll.resolve() == ntdll,
          'expected private Wine runtime')
     ntdll.unlink()
     shutil.copyfile(args.ntdll or args.candidate / 'ntdll.dll', ntdll)
     package = lib / 'fg-4.0.2'
-    package.mkdir()
-    for name in ('amdxc64.dll', FG, 'metal-fg.dylib'):
-        if not (args.omit_metal and name == 'metal-fg.dylib'):
-            shutil.copyfile(ROOT / 'release/lib/wine/fg-4.0.2' / name, package / name)
-    shutil.copyfile(args.candidate / 'dxgi.dll', package / 'dxgi.dll')
+    need(not package.is_symlink(), 'expected a private FG package')
+    package.mkdir(exist_ok=True)
+    release = ROOT / 'release/lib'
+    # A packaged Wine can already contain these files. Never write through
+    # links or leave an old library active in the missing-Metal test.
+    for name in ('amdxc64.dll', FG, 'metal-fg.dylib', 'dxgi.dll'):
+        (package / name).unlink(missing_ok=True)
+    # Keep the original SDK provider separate from the Wine forwarder with
+    # the same filename. Never mix a partial candidate pair with release/.
+    pair = args.candidate / 'fg-4.0.2'
+    if not pair.exists() and not pair.is_symlink():
+        pair = release / 'wine/fg-4.0.2'
+    libraries = {name: stage_library(pair, pair, package / name) for name in ('amdxc64.dll', FG)}
+    libraries['dxgi.dll'] = stage_library(args.candidate, args.candidate, package / 'dxgi.dll')
+    fsr = lib.parent / 'metal-fsr4.dylib'
+    fsr.unlink(missing_ok=True)
+    libraries[fsr.name] = stage_library(args.candidate, release, fsr)
+    if not args.omit_metal:
+        fg = package / 'metal-fg.dylib'
+        libraries[fg.name] = stage_library(args.candidate, release / 'wine/fg-4.0.2', fg)
     for arch in ('x86_64-windows', 'aarch64-windows'):
         pe = root / 'package' / arch
         pe.mkdir(parents=True)
@@ -157,6 +228,11 @@ def stage(root, args, cfg):
             shutil.copyfile(src, pe / name)
             if (pe / name).read_bytes()[64:81] != b'Wine builtin DLL\0':
                 subprocess.run([runtime / 'bin/winebuild', '--builtin', pe / name], check=True)
+            installed = lib / arch / name
+            if installed.exists() or installed.is_symlink():
+                need(installed.parent.resolve() == installed.parent, 'expected a private Wine DLL directory')
+                installed.unlink()
+                shutil.copyfile(pe / name, installed)
     for name in ('scene_ffx_gamepath.hlsl', 'amd_fidelityfx_upscaler_dx12.dll', 'dxcompiler.dll', 'dxil.dll'):
         shutil.copyfile(Path(cfg['scene']) / name, game / name)
     for name in (LOADER, FG):
@@ -164,9 +240,10 @@ def stage(root, args, cfg):
     shutil.copyfile(game / LOADER, game / 'original-loader.dll')
     if args.direct:
         shutil.copyfile(game / FG, game / 'original-fg.dll')
+    return libraries
 
 
-def run(root, args, cfg):
+def run(root, args, cfg, libraries):
     wine, server = (root / 'runtime/bin' / name for name in ('wine', 'wineserver'))
     prefix, game = root / 'prefix', root / 'game'
     env = {k: os.environ[k] for k in ('HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'PATH') if k in os.environ}
@@ -174,7 +251,7 @@ def run(root, args, cfg):
                GRAPHICS_BACKEND='d3dmetal', D3DMETAL_RUNTIME_DIR=cfg['d3dmetal'],
                CROSSARCH_RUNTIME_DIR=cfg['d3dmetal'],
                WINEDLLOVERRIDES='mscoree,mshtml,winedbg.exe,winemenubuilder.exe=')
-    if args.standalone_316:
+    if args.standalone_316 or (args.runtime and (root / 'runtime/lib/d3dmetal').is_dir()):
         backend = str(root / 'runtime/lib/d3dmetal')
         env.update(D3DMETAL_RUNTIME_DIR=backend, CROSSARCH_RUNTIME_DIR=backend)
     need(not prefix.exists() and not prefix.is_symlink(), 'expected an unused prefix')
@@ -185,9 +262,7 @@ def run(root, args, cfg):
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             need(setup.returncode == 0, f'{command[0]} failed ({setup.returncode}): '
                  + setup.stdout[-1200:].decode(errors='replace'))
-        probe = dict(env,
-                     WF_CUBE_WIDTH='3440', WF_CUBE_HEIGHT='1440', WF_CUBE_RENDER_WIDTH='1720',
-                     WF_CUBE_RENDER_HEIGHT='720', WF_CUBE_MENU_AB='1', WF_CUBE_VISIBLE='0',
+        probe = dict(env, **args.dimensions, WF_CUBE_MENU_AB='1', WF_CUBE_VISIBLE='0',
                      WF_CUBE_FRAMES=str(FRAMES), WF_CUBE_SECONDS='120')
         if args.standalone_316:
             # Exercise the actual Wine package, with no AMD path or load-order overrides.
@@ -195,7 +270,7 @@ def run(root, args, cfg):
         else:
             probe.update(WINEDLLPATH=str(root / 'package'),
                          METAL_FSR4_ORIGINAL_LOADER=win(game / 'original-loader.dll'),
-                         METAL_FSR4_LIBRARY='\\??\\' + win(ROOT / 'release/lib/metal-fsr4.dylib'))
+                         METAL_FSR4_LIBRARY='\\??\\' + win(root / 'runtime/lib/metal-fsr4.dylib'))
             probe['WINEDLLOVERRIDES'] += ';amd_fidelityfx_loader_dx12=b;amd_fidelityfx_upscaler_dx12=n'
         if args.direct:
             probe.update(WF_CUBE_DIRECT_FG='1', METAL_FSR4_TRACE='1',
@@ -249,14 +324,20 @@ def run(root, args, cfg):
                          'upscaler-only mode intercepted game-owned FG')
                 elif args.direct or args.standalone_316:
                     need('FG_FORWARD ready=1 upgrade_requested=' + case[1] in text, 'standalone FG route missing')
+                unsupported = outside_fg_model(args.dimensions)
+                if unsupported:
+                    need('FG_NATIVE_BEGIN' not in text, 'unsupported display initialized a Metal graph')
                 with (output / 'frames.csv').open() as f:
-                    report = check(text, list(csv.DictReader(f)), case, args.omit_metal, args.recreate,
+                    report = check(text, list(csv.DictReader(f)), case, args.omit_metal or unsupported, args.recreate,
                                    args.legacy_camera, args.camera_gap, args.sdk_async, args.null_generation_callback)
+                report.update(check_sizes(text, args.dimensions))
+                if libraries:
+                    report['staged_libraries'] = libraries
                 print(json.dumps(report), flush=True)
             except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
                 text = read_logs()
                 details = [line for line in text.splitlines() if re.search(
-                    r'NATIVE_|FG_AUTO|FG_PRESENT_TOTAL|FAIL|FATAL|error|err:|_FALLBACK|shader replacement 78', line)]
+                    r'READY direct_ffx_cube|NATIVE_|FG_AUTO|FG_PRESENT_TOTAL|FAIL|FATAL|error|err:|_FALLBACK|shader replacement 78', line)]
                 print('\n'.join(details[:72]), text[-1400:], sep='\n', flush=True)
                 raise
     finally:
@@ -268,7 +349,11 @@ def run(root, args, cfg):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--candidate', type=Path, help='Directory with the test DLLs')
-    cli.add_argument('--runtime', type=Path, help='Packaged Wine for --standalone-316')
+    cli.add_argument('--runtime', type=Path, help='Wine tree to clone, required for --standalone-316')
+    cli.add_argument('--size', type=dimensions, default=DEFAULT_SIZE, metavar='WIDTHxHEIGHT',
+                     help='Output dimensions (default 3440x1440, max 3840x2160)')
+    cli.add_argument('--render-size', type=dimensions, metavar='WIDTHxHEIGHT',
+                     help='Render dimensions (default half of each output dimension)')
     cli.add_argument('--standalone-316', type=Path, help='Standalone upscaler and FG DLLs, swapchain 3.1.6')
     cli.add_argument('--ntdll', type=Path, help='Override the private Wine loader under test')
     cli.add_argument('--direct', type=Path, help='Test the standalone game FG DLL entry')
@@ -282,6 +367,10 @@ if __name__ == '__main__':
                      help='Use game-recorded interpolation commands and a game present callback')
     cli.add_argument('--build-only', action='store_true')
     args = cli.parse_args()
+    try:
+        args.dimensions = sizes(args.size, args.render_size)
+    except ValueError as exc:
+        cli.error(str(exc))
     if args.camera_gap:
         need(not args.recreate, 'camera loss requires a continuous context')
         args.legacy_camera = True
@@ -292,13 +381,12 @@ if __name__ == '__main__':
         args.case = args.case or ['11']
         need(all(c in ('10', '11') for c in args.case), 'standalone test requires the FSR 4 upscaler')
     else:
-        need(not args.runtime, 'use --runtime only with --standalone-316')
         args.case = args.case or ['00', '10', '01', '11']
         need(args.build_only or args.candidate is not None, 'provide --candidate')
     need(len(set(args.case)) == len(args.case), 'duplicate case')
     config = {} if args.build_only else json.loads((ROOT / '.local/fg401/inputs.json').read_text())
     with tempfile.TemporaryDirectory(dir=None if args.build_only else BUILD, prefix='native-cube-') as name:
         work = Path(name).resolve()
-        stage(work, args, config)
+        staged = stage(work, args, config)
         if not args.build_only:
-            run(work, args, config)
+            run(work, args, config, staged)

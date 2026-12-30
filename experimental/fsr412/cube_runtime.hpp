@@ -15,10 +15,24 @@ static constexpr unsigned cubeDepthFormat=44; // DXGI_FORMAT_R24G8_TYPELESS
 static const char* depthSource=R"MSL(
 #include <metal_stdlib>
 using namespace metal;
-kernel void unpackD24(device const uint* plane [[buffer(0)]], constant uint& stride [[buffer(1)]],
+kernel void prepareDepth(device const uint* plane [[buffer(0)]], constant uint4& layout [[buffer(1)]],
                       texture2d<float, access::write> z [[texture(0)]], uint2 p [[thread_position_in_grid]]) {
-    if (p.x<z.get_width() && p.y<z.get_height())
-        z.write(float4(float(plane[p.y*stride+p.x]&0xffffffu)/16777215.f),p);
+    // The prepass probes one neighbour beyond the active viewport. With
+    // reverse Z an old, larger viewport must never win the depth test.
+    if (p.x>layout.y || p.y>layout.z || p.x>=z.get_width() || p.y>=z.get_height()) return;
+    float depth=0.f;
+    if (p.x<layout.y && p.y<layout.z) {
+        const uint bits=plane[p.y*layout.x+p.x];
+        // Lite chooses the largest value in a neighbourhood. Convert only
+        // this private view. The game's depth plane is also used for FG.
+        if (layout.w & 1u) {
+            depth=1.f-clamp(as_type<float>(bits),0.f,1.f);
+        } else {
+            const uint d=bits & 0xffffffu;
+            depth=float((layout.w & 2u) ? d : 0xffffffu-d)/16777215.f;
+        }
+    }
+    z.write(float4(depth),p);
 }
 )MSL";
 #endif
@@ -51,7 +65,7 @@ struct CubeLibrary {
               [manifest[@"networks"][@"lite"][@"id"] isEqual:@"FSR4L-i8"],@"incomplete matrix graph");
         pipes=compile(device,[root stringByAppendingPathComponent:@"matrix"],manifest[@"modules"]);
 #ifndef WF_FSR412_INLINE_DEPTH
-        depth=pipeline([NSString stringWithUTF8String:depthSource],@"unpackD24");
+        depth=pipeline([NSString stringWithUTF8String:depthSource],@"prepareDepth");
 #endif
         NSData *msl=readFile(root,@"cube/rcas.metal",@CUBE_RCAS_SHA);
         rcas=pipeline([[NSString alloc] initWithData:msl encoding:NSUTF8StringEncoding],@"fsr_rcas_pass");
@@ -73,6 +87,7 @@ struct CubeContext {
     id<MTLCommandQueue> queue;
     std::shared_ptr<CubeLibrary> lib;
     std::unique_ptr<Encoder> graph;
+    unsigned maxW,maxH;
     unsigned frames=0;
     uint64_t owned=0;
     float previous=1.f;
@@ -86,8 +101,8 @@ struct CubeContext {
         return b;
     }
 
-    explicit CubeContext(FullMetalArgs *a) {
-        need(a->maxWidth==W && a->maxHeight==H,"Cube 4.1.2 requires 3440x1440");
+    explicit CubeContext(FullMetalArgs *a):maxW(a->maxWidth),maxH(a->maxHeight) {
+        need(wfLite::bounds(maxW,maxH),"Lite output exceeds the SDK tensor bucket");
         need(!getenv("METAL_FSR4_NEURAL_HEIGHT"),"full-size Cube assets required");
 #ifdef WF_FSR412_EMBEDDED_ASSETS
         NSString *folder=@"";
@@ -108,6 +123,7 @@ struct CubeContext {
         a->params.format[0]=wfLiteUnsharpened;
 #ifdef WF_FSR412_PACKED_INPUT
         a->params.format[1]=wfLiteFloatColorDepth;
+        if([lib->manifest[@"active_extents"] intValue]==1)a->params.format[2]=wfLite::capability;
 #endif
         if (a->params.reserved==wfMapRequest) {
             persistent=true;
@@ -135,21 +151,18 @@ struct CubeContext {
         return t;
     }
 
-    void start(const Fsr4FrameParams& p, [[maybe_unused]] bool floatDepth) {
-        unsigned rw=p.renderWidth, rh=p.renderHeight;
-        auto model=fsr4ModelForSize(W,H,rw,rh);
-        need(model!=Fsr4ModelPreset::Unsupported && model!=Fsr4ModelPreset::NativeAA,"unexpected Cube profile");
+    void start(const Fsr4FrameParams& p) {
+        unsigned rw=p.renderWidth, rh=p.renderHeight, W=p.width, H=p.height;
         graph=std::make_unique<Encoder>(device,[lib->root stringByAppendingPathComponent:@"matrix"],
-                                        lib->manifest,lib->pipes,rw,rh);
+                                        lib->manifest,lib->pipes,rw,rh,W,H);
         auto& g=*graph;
         owned=g.scratch.length+g.weights.length;
         g.history=image(rgba,W,H); g.reprojected=image(rgba,W,H); g.output=image(rgba,W,H);
         g.recurrent=image(MTLPixelFormatRGBA8Unorm,W,H);
         g.autoexp=image(MTLPixelFormatR32Float,2,1);
         g.exposure=image(MTLPixelFormatRG32Float,1,1,true);
-#ifndef WF_FSR412_INLINE_DEPTH
-        if (!floatDepth) g.depth=image(MTLPixelFormatR32Float,rw,rh);
-#endif
+        // The depth conversion texture follows the current input viewport. The
+        // neural scratch, output and history follow the display resolution.
         need(owned<400ull*1024*1024,"Lite resource budget");
     }
 
@@ -159,22 +172,27 @@ struct CubeContext {
         const auto entered=now();
 #endif
         const auto& p=a->params;
-        unsigned rw=p.renderWidth,rh=p.renderHeight;
-        need(p.width==W && p.height==H && rw && rh && rw<=W && rh<=H &&
+        unsigned rw=p.renderWidth,rh=p.renderHeight,W=p.width,H=p.height;
+        const bool dynamic=p.reserved&wfLite::dynamicBit;
+        need(W<=maxW && H<=maxH && wfLite::frame(W,H,rw,rh,dynamic) &&
              a->frame==frames && (frames || p.reset==1) && p.reset<=1,"Lite frame contract");
         const bool packedColor=p.format[0]==26;
-        bool floatDepth=false;
+        [[maybe_unused]] const bool directDepth=p.format[1]!=44 && p.inverted;
 #ifdef WF_FSR412_PACKED_INPUT
-        floatDepth=(packedColor || p.format[0]==10) && p.format[1]==19 && p.format[2]==34 && p.format[3]==2;
-#endif
-        need(floatDepth || (p.format[0]==10 && p.format[1]==cubeDepthFormat && p.format[2]==34 && p.format[3]==54),
+        need(wfLite::layout(p.format[0],p.format[1],p.format[2],p.format[3]),"unsupported Lite formats");
+#else
+        need(p.format[0]==10 && p.format[1]==cubeDepthFormat && p.format[2]==34 && p.format[3]==54,
              "unexpected Cube color, depth, motion or exposure format");
-        const bool sharpen=p.reserved==1;
-        need(p.inverted==1 && !p.jittered && p.reserved<=1 &&
+#endif
+        const bool sharpen=p.reserved&1;
+#ifdef WF_FSR412_INLINE_DEPTH
+        need(p.inverted==1,"inline probe expects reversed depth");
+#endif
+        need(p.inverted<=1 && !p.jittered && p.reserved<=3 &&
              (sharpen ? p.padding>=.25f && p.padding<=1.f : p.padding==0.f) &&
              std::isfinite(p.exposure) && p.exposure>0 && std::isfinite(p.jx) && std::isfinite(p.jy) &&
              std::isfinite(p.mvx) && std::isfinite(p.mvy),"Lite constants");
-        const unsigned bpp[]={packedColor?4u:8u,4,4,floatDepth?16u:2u};
+        const unsigned bpp[]={packedColor?4u:8u,4,4,p.format[3]==54?2u:p.format[3]==41?4u:16u};
         Buffer buffers[4];
         for(unsigned i=0;i<4;i++) {
             unsigned w=i==3?1:rw,h=i==3?1:rh;
@@ -187,9 +205,12 @@ struct CubeContext {
              "Lite output span");
         Buffer result=mappedBuffer(4,a->output,a->outputBytes);
         Texture dest=view(result,rgba,W,H,p.outputPitch,true);
-        if (!graph || graph->c.renderW!=rw || graph->c.renderH!=rh) {
-            need(p.reset,"profile change without reset");
-            start(p,floatDepth);
+        if (!graph || graph->W!=W || graph->H!=H || graph->ultra!=wfLite::ultra(W,rw)) {
+            need(p.reset,"display or model change without reset");
+            start(p);
+        } else if (graph->c.renderW!=rw || graph->c.renderH!=rh) {
+            need(dynamic || p.reset,"preset change without reset");
+            graph->setRenderSize(rw,rh);
         }
         auto& g=*graph;
         auto& c=g.c;
@@ -199,12 +220,18 @@ struct CubeContext {
         g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
 #else
         // D3D12 copies only the four-byte depth plane from D32S8.
-        if (floatDepth) g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
+        if (directDepth) g.depth=view(buffers[1],MTLPixelFormatR32Float,rw,rh,p.pitch[1],false);
+        else if (!g.depth || g.depth.width<rw || g.depth.height<rh) {
+            owned=g.scratch.length+g.weights.length+g.history.allocatedSize+g.reprojected.allocatedSize+
+                  g.output.allocatedSize+g.recurrent.allocatedSize+g.autoexp.allocatedSize+g.exposure.allocatedSize;
+            g.depth=image(MTLPixelFormatR32Float,dynamic?W:rw,dynamic?H:rh);
+            need(owned<400ull*1024*1024,"Lite resource budget");
+        }
 #endif
 #ifdef WF_FSR412_TRANSFER_STAMPS
         const auto ready=now();
 #endif
-        const float expValue=floatDepth ? *static_cast<const float*>(buffers[3].contents)
+        const float expValue=p.format[3]!=54 ? *static_cast<const float*>(buffers[3].contents)
             : float(*static_cast<const _Float16*>(buffers[3].contents));
         need(std::isfinite(expValue) && expValue>=0,"exposure input");
         float exposure[]={expValue,0};
@@ -212,7 +239,7 @@ struct CubeContext {
         c.jitter[0]=p.jx; c.jitter[1]=p.jy;
         c.motionScale[0]=p.mvx; c.motionScale[1]=p.mvy;
         c.reset=p.reset; c.preExposure=p.exposure; c.prevExposure=p.reset?p.exposure:previous;
-        c.rcas=p.reserved; c.sharpness=sharpen ? 1.f+std::log2(p.padding)*.5f : 0.f;
+        c.rcas=unsigned(sharpen); c.sharpness=sharpen ? 1.f+std::log2(p.padding)*.5f : 0.f;
         auto cb=[queue commandBuffer];
         need(cb!=nil,"Lite command buffer");
         if (p.reset) {
@@ -228,15 +255,15 @@ struct CubeContext {
             [blit endEncoding];
         }
 #ifndef WF_FSR412_INLINE_DEPTH
-        if (!floatDepth) {
+        if (!directDepth) {
             auto depthEncoder=[cb computeCommandEncoder];
             need(depthEncoder!=nil,"depth encoder");
-            unsigned stride=p.pitch[1]/4;
+            unsigned layout[]={p.pitch[1]/4,rw,rh,unsigned(p.format[1]!=44) | (p.inverted<<1)};
             [depthEncoder setComputePipelineState:lib->depth];
             [depthEncoder setBuffer:buffers[1] offset:0 atIndex:0];
-            [depthEncoder setBytes:&stride length:4 atIndex:1];
+            [depthEncoder setBytes:layout length:sizeof(layout) atIndex:1];
             [depthEncoder setTexture:g.depth atIndex:0];
-            [depthEncoder dispatchThreadgroups:MTLSizeMake((rw+7)/8,(rh+7)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+            [depthEncoder dispatchThreadgroups:MTLSizeMake((rw+8)/8,(rh+8)/8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
             [depthEncoder endEncoding];
         }
 #endif
@@ -252,7 +279,7 @@ struct CubeContext {
             [enc setComputePipelineState:lib->rcas];
             [enc setBytes:&params length:sizeof(params) atIndex:0];
             [enc setTexture:g.exposure atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(W/16,H/16,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake((W+15)/16,(H+15)/16,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
         } else {
             [enc setComputePipelineState:lib->opaque];
             [enc dispatchThreads:MTLSizeMake(W,H,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
@@ -265,19 +292,23 @@ struct CubeContext {
         const auto submit=now();
 #endif
         [cb commit];
-        if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))!=0) _Exit(51);
+        // While GPU work is pending the D3D12 buffers are still aliased.
+        // On a slow frame drain the command buffer before falling back.
+        const bool late=dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))!=0;
+        if(late) [cb waitUntilCompleted];
         a->pending=0;
         g.color=nil; g.mv=nil;
 #ifdef WF_FSR412_INLINE_DEPTH
         g.depth=nil;
 #else
-        if (floatDepth) g.depth=nil;
+        if (directDepth) g.depth=nil;
 #endif
+        need(!late,"Lite GPU timeout");
         need(cb.status==MTLCommandBufferStatusCompleted && cb.GPUEndTime>cb.GPUStartTime &&
              cb.GPUStartTime>0,"Lite GPU completion or timestamps");
         a->gpuMs=(cb.GPUEndTime-cb.GPUStartTime)*1000;
 #ifdef WF_FSR412_MOTION_PROBE
-        if (floatDepth && frames%120<12)
+        if (directDepth && frames%120<12)
             sampleMotion(p,frames+1,buffers[1].contents,buffers[2].contents);
 #endif
 #ifdef WF_FSR412_TRANSFER_STAMPS

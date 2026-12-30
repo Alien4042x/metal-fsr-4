@@ -1,5 +1,5 @@
 #pragma once
-// Opt-in 3440 x 1440 test. No global installation and no fallback provider.
+// Opt-in game adapter. No global installation and no fallback provider.
 #include <chrono>
 #include <thread>
 #include <cstdarg>
@@ -13,6 +13,7 @@ inline double elapsed(Clock::time_point a,Clock::time_point b){
 inline void need(bool ok,const char* s){FrameGenerationBridge::need(ok,s);}
 inline void check(HRESULT hr,const char* s){FrameGenerationBridge::check(hr,s);}
 #include "../tail/live.hpp"
+#include "extent.hpp"
 #include "triplet.hpp"
 #include "ui_reference.hpp"
 #include "input_wait.hpp"
@@ -196,6 +197,7 @@ struct Session {
 #ifdef WF_FG401_ASYNC
     struct {
         bool calibrated=false,recording=false,registered=false;
+        D3D12_COMMAND_LIST_TYPE type=D3D12_COMMAND_LIST_TYPE_DIRECT;
         float minNits=0,maxNits=0;
         unsigned recorded=0,submitted=0;
         uint64_t id=0;
@@ -228,8 +230,7 @@ inline bool earlySelected(){
     return enabled;
 }
 inline std::atomic<Session*> live{nullptr};
-constexpr unsigned maxWidth=2293,maxHeight=960;
-inline bool compatible(const DXGI_SWAP_CHAIN_DESC1& d,const ffxDispatchDescUpscale& in,UINT flags){
+inline bool compatible(const DXGI_SWAP_CHAIN_DESC1& d,const ffxDispatchDescUpscale& in,UINT flags,bool dynamic){
     static unsigned calls=0,previousWidth=0,previousHeight=0;
     static float lastFov=0;
     auto* s=live.load(std::memory_order_acquire);
@@ -249,13 +250,23 @@ inline bool compatible(const DXGI_SWAP_CHAIN_DESC1& d,const ffxDispatchDescUpsca
             calls,unsigned(in.reset),in.cameraFovAngleVertical,in.preExposure,
             in.jitterOffset.x,in.jitterOffset.y,in.frameTimeDelta);
     lastFov=in.cameraFovAngleVertical;
-    const bool known=(previousWidth==maxWidth&&previousHeight==maxHeight)||
-                     (previousWidth==2024&&previousHeight==847)||
-                     (previousWidth==1720&&previousHeight==720)||(previousWidth==1146&&previousHeight==480);
-    return d.Width==3440&&d.Height==1440&&known&&
+    return extent::render(d.Width,d.Height,in.renderSize.width,in.renderSize.height,dynamic)&&
+           std::isfinite(in.jitterOffset.x)&&std::isfinite(in.jitterOffset.y)&&
+           std::isfinite(in.motionVectorScale.x)&&std::isfinite(in.motionVectorScale.y)&&
+           std::isfinite(in.frameTimeDelta)&&in.frameTimeDelta>0&&
            std::isfinite(in.cameraNear)&&std::isfinite(in.cameraFar)&&in.cameraFovAngleVertical>0&&
            in.cameraFovAngleVertical<3.141593f&&std::isfinite(in.viewSpaceToMetersFactor)&&in.viewSpaceToMetersFactor>=0;
 }
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE) && defined(WF_FG401_ASYNC)
+#define WF_FG_VALIDATE_BEFORE_REGISTER
+// Both callers supply mutable descriptors (the AMD generation callback and
+// recordEarly). The generic dispatch signature alone erases mutability.
+inline ffxReturnCode_t skipGeneration(const ffxDispatchDescHeader* desc){
+    auto* out=reinterpret_cast<ffxDispatchDescFrameGeneration*>(const_cast<ffxDispatchDescHeader*>(desc));
+    out->numGeneratedFrames=0;
+    return FFX_API_RETURN_OK;
+}
+#endif
 inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* desc){
     auto* s=live.load(std::memory_order_acquire);
     if(!s||!desc)return FFX_API_RETURN_ERROR_PARAMETER;
@@ -264,6 +275,11 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
     const auto entry=bench::us();
 #endif
     FgCapture176::ProviderScope scope;
+#ifdef WF_FG_VALIDATE_BEFORE_REGISTER
+    bool discardable=false;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> prefix;
+#endif
     try{
         if(desc->type==FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2){
             auto pre=*reinterpret_cast<const ffxDispatchDescFrameGenerationPrepareV2*>(desc);
@@ -282,6 +298,10 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
             return rc;
         }
         if(desc->type!=FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION)return s->dispatch(ctx,desc);
+#ifdef WF_FG_VALIDATE_BEFORE_REGISTER
+        // A rejected early recording still gets an ordinary callback at Present.
+        if(s->failed.load())return skipGeneration(desc);
+#endif
         auto fg=*reinterpret_cast<const ffxDispatchDescFrameGeneration*>(desc);
 #ifdef WF_FG401_ASYNC
         if(earlySelected()&&!s->early.recording){
@@ -289,7 +309,8 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
             // callback path after every reset. Never cache either texture.
             auto& e=s->early;
             need(!e.registered,"duplicate generation callback");
-            e.calibrated=fg.numGeneratedFrames==1 && !fg.header.pNext &&
+            if(fg.commandList)e.type=static_cast<ID3D12GraphicsCommandList*>(fg.commandList)->GetType();
+            e.calibrated=fg.commandList && fg.numGeneratedFrames==1 && !fg.header.pNext &&
                 fg.backbufferTransferFunction==FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB &&
                 fg.presentColor.state==FFX_API_RESOURCE_STATE_PRESENT &&
                 fg.outputs[0].state==FFX_API_RESOURCE_STATE_UNORDERED_ACCESS &&
@@ -305,7 +326,20 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
 #endif
         auto& record=s->prepared[fg.frameID%s->prepared.size()];
         auto* cmd=static_cast<ID3D12GraphicsCommandList*>(fg.commandList);
+#ifdef WF_FG_VALIDATE_BEFORE_REGISTER
+        need(!t.pending.load()&&!t.split&&!DllNativeSplit::current,"generation still pending");
+        discardable=true;
+        need((cmd||s->early.recording)&&record.id==fg.frameID,"generation order");
+        auto* sdk=cmd;
+        const auto type=cmd?cmd->GetType():s->early.type;
+        need(type==D3D12_COMMAND_LIST_TYPE_DIRECT || type==D3D12_COMMAND_LIST_TYPE_COMPUTE,
+             "unsupported FG queue type");
+        check(t.device->CreateCommandAllocator(type,IID_PPV_ARGS(&allocator)),"FG prefix allocator");
+        check(t.device->CreateCommandList(0,type,allocator.Get(),nullptr,IID_PPV_ARGS(&prefix)),"FG prefix list");
+        cmd=prefix.Get();
+#else
         need(cmd&&!t.pending.load()&&!t.split&&record.id==fg.frameID,"generation order");
+#endif
         t.current=t.sequence?1:0;
         auto& f=t.frames[t.current];
         f=TailTrial::Frame{};
@@ -343,15 +377,42 @@ inline ffxReturnCode_t dispatch(ffxContext* ctx,const ffxDispatchDescHeader* des
         if(bench::mode.load()==bench::Exact && fg.frameID>=bench::snapshotAt())
 #endif
         s->triplet.record(t.device,t.split->tail,fg,record.reset,record.clean);
+#ifdef WF_FG_VALIDATE_BEFORE_REGISTER
+        need(t.middle && fg.numGeneratedFrames==1,"generation output");
+        t.split->privateAllocator=allocator;
+        if(s->early.recording){
+            // A successful query irrevocably registers a list for presentation.
+            // Defer this until all graph and output checks have passed.
+            ffxQueryDescFrameGenerationSwapChainInterpolationCommandListDX12 list{};
+            list.header.type=FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_INTERPOLATIONCOMMANDLIST_DX12;
+            fg.commandList=nullptr;
+            list.pOutCommandList=&fg.commandList;
+            need(!s->bridge->query(&s->bridge->swapContext,&list.header)&&fg.commandList,"early list");
+            sdk=static_cast<ID3D12GraphicsCommandList*>(fg.commandList);
+            s->early.registered=true;
+            discardable=false;
+        }
+        t.split->attachValidated(sdk,&discardable);
+        cmd=sdk;
+#endif
         s->submission=fg.frameID;
         t.pending.store(cmd,std::memory_order_release);
         return rc;
     }catch(const std::exception& e){
         s->failed.store(true);
+#ifdef WF_FG_VALIDATE_BEFORE_REGISTER
+        auto& t=s->trial;
+        if(discardable && (!t.split||!t.split->submitted)){
+            t.split.reset();t.middle.Reset();t.allocator.Reset();
+            log("FALLBACK generation=%s early=%u action=original",e.what(),unsigned(s->early.recording));
+            return skipGeneration(desc);
+        }
+#endif
         log("ERROR dispatch=%s",e.what());
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
 }
+#undef WF_FG_VALIDATE_BEFORE_REGISTER
 // Reuse the game's one queue observer. Only the exact SDK list with a
 // completed recording is intercepted. Keep normal game and upscaler traffic.
 inline bool submit(ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists){
@@ -437,10 +498,43 @@ inline bool submit(ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists){
 // bridge constructs ONLY the provider. Publish it at an upscale boundary.
 // The worker never writes the active bridge, or takes its presentation lock.
 struct Startup {
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    // Reserve the observer before camera installation, including the time
+    // between creating a splash window and its first upscale (if any).
+    inline static std::atomic<bool> reserved{false};
+    void claim(){
+        bool free=false;
+        need(reserved.compare_exchange_strong(free,true),"exclusive FG owner");
+        static Session* const retained=new Session;
+        state=retained;
+    }
+    void release(){
+        if(!state)return;
+        staged.close(); // A window can disappear before the first activate().
+        auto& t=state->trial;
+        if(TailTrial::active==&t){
+            t.releaseGraph();
+            t.frames.clear();t.weights={};t.fence.Reset();t.serial=0;
+            t.device=nullptr;t.views.device=nullptr;
+            TailTrial::active=nullptr;
+        }
+        state->ui={};
+        state->triplet.close();
+        state->bridge=nullptr;state->dispatch=nullptr;
+        state->prepared={};state->submission=0;
+        state->failed.store(false);
+#ifdef WF_FG401_ASYNC
+        state->early={};
+#endif
+        state=nullptr;
+        reserved.store(false,std::memory_order_release);
+    }
+#endif
     std::thread worker;
     std::atomic<bool> ready{false};
     FrameGenerationBridge staged;
     Session* state=nullptr;
+    DXGI_SWAP_CHAIN_DESC1 profile{};
     unsigned skipped=0;
     bool waitForTest=false;
     void finish(){if(worker.joinable())worker.join();}
@@ -464,13 +558,27 @@ struct Startup {
         need(!live.load()&&!TailTrial::active&&DllNativeSplit::queueOriginal,"exclusive FG owner");
         // Device method observers outlive the provider, including a failed
         // start. Install before concurrent game rendering begins.
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+        need(state,"missing FG reservation");
+        state->triplet=Triplet{};
+#if defined(WF_FG401_ASYNC) || defined(WF_FG401_CUBE_TIMING)
+        state->worker.reopen();
+#endif
+#else
         static Session* const retained=new Session;
         state=retained;
+#endif
         state->bridge=&fg;
+        profile=d;
+        const auto limit=extent::maximum(d.Width,d.Height);
         const auto start=Clock::now();
-        log("START output=%ux%u maximum=%ux%u camera=%s",d.Width,d.Height,maxWidth,maxHeight,camera);
+        log("START output=%ux%u maximum=%ux%u camera=%s",d.Width,d.Height,limit.width,limit.height,camera);
         state->ui.init(device,d);
         need(metalFgShaderCache::prepare(device),"AMD shader cache");
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+        for(auto& pipeline:metalFgShaderCache::pipelines)pipeline.store(nullptr);
+        metalFgShaderCache::replaced.store(0);
+#endif
         state->trial.init(device,"fast",false,true);
 #ifdef WF_FG402_REFERENCE
         state->referenceGpu.init(device);
@@ -481,7 +589,7 @@ struct Startup {
         need(n&&n<4096,"FG module path");
         ffxCreateContextDescFrameGeneration options{};
         options.displaySize={d.Width,d.Height};
-        options.maxRenderSize={maxWidth,maxHeight};
+        options.maxRenderSize={limit.width,limit.height};
         options.backBufferFormat=ffxApiGetSurfaceFormatDX12(d.Format);
         options.flags=FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
         auto installed=Clock::now();

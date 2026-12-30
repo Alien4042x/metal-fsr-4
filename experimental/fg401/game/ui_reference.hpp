@@ -1,5 +1,6 @@
 #pragma once
 #include <d3dcompiler.h>
+#include "extent.hpp"
 
 // HUDLessColor is compared against presentColor by the FG provider. KCD2
 // still changes scene pixels after the pre-UI copy. Match small differences
@@ -18,7 +19,7 @@ struct UiReference {
     void init(ID3D12Device* device,const DXGI_SWAP_CHAIN_DESC1& desc){
         char flag[2]{};
         if(GetEnvironmentVariableA("METAL_FG401_UI_CORRECTION",flag,2)!=1||flag[0]!='1')return;
-        if(desc.Width!=3440||desc.Height!=1440||desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM)return;
+        if(!extent::display(desc.Width,desc.Height)||desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM)return;
         static constexpr char shader[]=R"(
 Texture2D<float4> clean : register(t0);
 Texture2D<float4> present : register(t1);
@@ -31,14 +32,18 @@ float support(int2 q, float3 nearColor, float3 direction) {
 }
 [numthreads(8,8,1)]
 void cs(uint3 p:SV_DispatchThreadID) {
+    uint width,height;
+    clean.GetDimensions(width,height);
+    if(p.x>=width||p.y>=height)return;
+    int2 last=int2(width-1,height-1);
     const float tolerance=6.5/255.0;
     int2 at=int2(p.xy);
     float4 a=clean.Load(int3(at,0)), b=present.Load(int3(at,0));
     float3 delta=b.rgb-a.rgb;
     bool ui=peak(abs(delta))>tolerance;
     [branch] if(ui) {
-        int2 l=max(at-int2(1,0),0), r=min(at+int2(1,0),int2(3439,1439));
-        int2 u=max(at-int2(0,1),0), v=min(at+int2(0,1),int2(3439,1439));
+        int2 l=max(at-int2(1,0),0), r=min(at+int2(1,0),last);
+        int2 u=max(at-int2(0,1),0), v=min(at+int2(0,1),last);
         float3 L=clean.Load(int3(l,0)).rgb, R=clean.Load(int3(r,0)).rgb;
         float3 U=clean.Load(int3(u,0)).rgb, V=clean.Load(int3(v,0)).rgb;
         // Sharpening pushes the centre away from its neighbours. Only
@@ -93,11 +98,12 @@ void cs(uint3 p:SV_DispatchThreadID) {
                 const ffxDispatchDescFrameGeneration& fg,ID3D12Resource* scene){
         if(!enabled)return;
         auto& slot=slots[fg.frameID%2];
+        const auto output=slot.image->GetDesc();
         auto* real=static_cast<ID3D12Resource*>(fg.presentColor.resource);
         need(scene&&real&&real!=scene&&fg.presentColor.state==FFX_API_RESOURCE_STATE_PRESENT,"UI reference inputs");
         for(auto* r:{real,scene}){
             auto desc=r->GetDesc();
-            need(desc.Width==3440&&desc.Height==1440&&desc.Format==DXGI_FORMAT_R8G8B8A8_UNORM&&
+            need(desc.Width==output.Width&&desc.Height==output.Height&&desc.Format==DXGI_FORMAT_R8G8B8A8_UNORM&&
                  desc.SampleDesc.Count==1&&desc.DepthOrArraySize==1&&!(desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE),
                  "UI reference format");
         }
@@ -115,7 +121,7 @@ void cs(uint3 p:SV_DispatchThreadID) {
         cmd->SetComputeRootSignature(root.Get());
         cmd->SetComputeRootDescriptorTable(0,heap->GetGPUDescriptorHandleForHeapStart());
         cmd->SetPipelineState(pso.Get());
-        cmd->Dispatch(3440/8,1440/8,1);
+        cmd->Dispatch(UINT((output.Width+7)/8),(output.Height+7)/8,1);
         for(auto& b:bars)std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
         cmd->ResourceBarrier(2,bars);
         if(fg.frameID<4||fg.frameID%240==0)log("UI_REFERENCE recorded=%llu",fg.frameID);

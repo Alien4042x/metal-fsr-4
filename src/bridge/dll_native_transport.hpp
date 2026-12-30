@@ -1,4 +1,6 @@
 #include <mutex>
+#include <atomic>
+#include "lite_recovery.hpp"
 // WineForge-Internal: fsr-lab/dll-owned-native-transport-v1.
 // Experimental ONE-context/base-list route, with explicit caller display rebind.
 // No Scene callback. Not a production game deployment.
@@ -14,6 +16,7 @@ static void need(bool v,const char* message){if(!v)throw std::runtime_error(mess
 #include "fg_package.hpp"
 #include "../runtime/fsr_switches.hpp"
 #include "fsr4_ffx_status.hpp"
+#include "fsr4_lite_contract.hpp"
 #if defined(FSR4_PROVIDER_INLINE_HELPER)
 // WineForge-Internal: fsr4/provider-owned-native-helper-v1.
 // The FidelityFX provider PE owns the native entry; no D3D12 preload is needed.
@@ -32,8 +35,9 @@ class DllNativeTransport {
  D3D12_RESOURCE_DESC descriptions[5]{};D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[5]{};UINT64 capacities[5]{};
  std::unique_ptr<DllNativeSplit> split;
  bool persistent=false,mapped=false,historyValid=false;
+ std::atomic<bool> nativeFailed{false};
 #ifdef WF_FSR412_PACKED_INPUT
- bool unsharpened=false,floatColorDepth=false;
+ bool flexible=false;
 #endif
  // CopyTextureRegion takes a whole input subresource. Its footprint may
  // exceed the logical area sampled by Metal. Validate all five spans before
@@ -66,10 +70,10 @@ class DllNativeTransport {
 #ifdef WF_FSR412_PACKED_INPUT
     // Pinned views must survive a return to the maximum preset and a
     // switch to half-float color. Depth and motion may be padded to 4x4.
-    if(!output&&i<3&&packet.params.format[1]==DXGI_FORMAT_R32G8X24_TYPELESS){
+    if(!output&&(i<3||i==4)){
      auto largest=desc;
      if(!i)largest.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
-     const UINT w=(renderW+3)&~3u,h=(renderH+3)&~3u;
+     const UINT w=i==4?maxW:(renderW+3)&~3u,h=i==4?maxH:(renderH+3)&~3u;
      if(largest.Width<w)largest.Width=w;
      if(largest.Height<h)largest.Height=h;
      D3D12_PLACED_SUBRESOURCE_FOOTPRINT cap{};
@@ -85,7 +89,7 @@ class DllNativeTransport {
     // Keep the depth unpacker and exposure layout fixed for this context.
     if(nextDesc[i].Format!=descriptions[i].Format){
 #ifdef WF_FSR412_PACKED_INPUT
-     if(i!=0||!floatColorDepth||descriptions[1].Format!=DXGI_FORMAT_R32G8X24_TYPELESS)return false;
+     if(i!=0||!flexible)return false;
 #else
      return false;
 #endif
@@ -129,10 +133,71 @@ class DllNativeTransport {
 #endif
  std::array<ID3D12Resource*,5> retained{};
  unsigned frames=0;void** queueTable=nullptr;void* originalExecute=nullptr;
- void finishPrevious(){
+#ifdef WF_FSR412_PACKED_INPUT
+ // One owner at a time. If shutdown races a blocked queue, preserve that
+ // whole submission until a later context can prove the GPU is finished.
+ struct Deferred {
+  DllNativeSplit* recording;
+  std::array<ID3D12Resource*,5> resources,buffers;
+  bool mapped;
+ };
+ inline static Deferred deferred{};
+ static bool retired(DllNativeSplit* recording){
+  return recording->fence->GetCompletedValue()>=2 || FAILED(recording->device->GetDeviceRemovedReason());
+ }
+ static void waitForRetirement(DllNativeSplit* recording){
+  const auto start=GetTickCount64();
+  while(!retired(recording) && GetTickCount64()-start<250)Sleep(1);
+ }
+ static bool reclaim(){
+  auto* recording=deferred.recording;
+  if(!recording)return true;
+  if(!wfLiteRecovery::retire(recording->completionUnsignaled,
+       [&]{return retired(recording);},
+       [&]{return SUCCEEDED(recording->queue->Signal(recording->fence,2));},
+       [&]{waitForRetirement(recording);}))return false;
+  printf("BRIDGE_RECLAIM completed=%llu\n",(unsigned long long)recording->fence->GetCompletedValue());
+  recording->completed=true;
+  delete recording;
+  for(auto r:deferred.resources)if(r)r->Release();
+  for(auto r:deferred.buffers)if(r){
+   if(deferred.mapped)r->Unmap(0,nullptr);
+   r->Release();
+  }
+  deferred={};
+  return true;
+ }
+#endif
+ void finishPrevious(bool closing=false){
   if(split){
-   if(!split->abandoned)split->completion();
-   if(persistent&&split->submitted)
+#ifdef WF_FSR412_PACKED_INPUT
+   {
+    // The fence can signal before the queue callback releases its last
+    // reference. Wait for the CPU too, without blocking unrelated queues.
+    std::unique_lock<std::mutex> registryLock(DllNativeSplit::registry);
+    if(DllNativeSplit::current==split.get() && !split->submitted){
+     *reinterpret_cast<void***>(split->head)=split->originalList;
+     DllNativeSplit::current=nullptr;
+     split->abandoned=true;
+    }
+    registryLock.unlock();
+    std::lock_guard<std::mutex> submission(split->submitting);
+   }
+   if(!closing && split->submissionFailed)throw std::runtime_error("queue submission failed");
+   if(closing && split->submitted){
+    if(!split->completionUnsignaled)waitForRetirement(split.get());
+    if(!retired(split.get())){
+     deferred={split.release(),retained,{inputs[0],inputs[1],inputs[2],inputs[3],output},mapped};
+     for(auto& input:inputs)input=nullptr;
+     output=nullptr;mapped=false;retained={};
+     puts("BRIDGE_DEFERRED_RELEASE waiting for queue completion");
+     return;
+    }
+    split->completed=true;
+   }
+#endif
+   if(!split->abandoned && !split->completed)split->completion();
+   if(!closing&&persistent&&split->submitted)
     need(split->completed&&split->fence->GetCompletedValue()==2,"shared frame still in use");
 #ifdef WF_FSR412_TRANSFER_STAMPS
    if(split->completed)stamps.report(frames);
@@ -168,14 +233,40 @@ class DllNativeTransport {
    puts("FSR_QUEUE_OBSERVER owner=dxgi");
    return;
   }
-  queueTable=*reinterpret_cast<void***>(probe);originalExecute=queueTable[10];need(!DllNativeSplit::queueOriginal,"single DLL queue observer");
+  queueTable=*reinterpret_cast<void***>(probe);originalExecute=queueTable[10];
+  // A queue can still enter the prior callback after its slot is restored.
+  // Keep the downstream target stable for the lifetime of those calls.
+  auto downstream=reinterpret_cast<DllNativeSplit::Execute>(originalExecute);
+  need(!DllNativeSplit::queueOriginal || DllNativeSplit::queueOriginal==downstream,"single DLL queue observer");
+  HMODULE self=nullptr;
+  need(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN|GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+       reinterpret_cast<LPCWSTR>(&DllNativeSplit::execute),&self)!=0,"pin queue observer");
   DWORD protection;check(VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&protection)?S_OK:E_FAIL,"queue vtable protect");
-  DllNativeSplit::queueOriginal=reinterpret_cast<DllNativeSplit::Execute>(originalExecute);queueTable[10]=reinterpret_cast<void*>(&DllNativeSplit::execute);
-  DWORD old;need(VirtualProtect(queueTable+10,sizeof(void*),protection,&old)!=0,"queue vtable restore protection");
+  if(!DllNativeSplit::queueOriginal)DllNativeSplit::queueOriginal=downstream;
+  const auto installed=InterlockedCompareExchangePointer(queueTable+10,
+     reinterpret_cast<void*>(&DllNativeSplit::execute),originalExecute)==originalExecute;
+  DWORD old;
+  if(!VirtualProtect(queueTable+10,sizeof(void*),protection,&old))
+   puts("BRIDGE_QUEUE protection restore failed");
+  need(installed,"queue observer changed during installation");
+ }
+ void restoreQueue() noexcept {
+  if(!queueTable)return;
+  DWORD protection,old;
+  if(!VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&protection)){
+   puts("BRIDGE_QUEUE unable to restore pinned observer");
+   return;
+  }
+  InterlockedCompareExchangePointer(queueTable+10,originalExecute,reinterpret_cast<void*>(&DllNativeSplit::execute));
+  if(!VirtualProtect(queueTable+10,sizeof(void*),protection,&old))
+   puts("BRIDGE_QUEUE protection restore failed");
  }
  bool initialize(){
   if(initialized)return true;
   if(owner&&owner!=this)return false;
+#ifdef WF_FSR412_PACKED_INPUT
+  if(!reclaim())return false;
+#endif
   const auto path=wfFgPackage::upscalerLibrary();need(!path.empty(),"Metal FSR library path required");
 #if defined(FSR4_PROVIDER_INLINE_HELPER)
   call=&LabFullFrame;
@@ -192,8 +283,7 @@ class DllNativeTransport {
 #endif
   int rc=call(path.c_str(),&args);need(rc==0&&args.completed,"native context init");
 #ifdef WF_FSR412_PACKED_INPUT
-  unsharpened=args.params.format[0]==wfLiteUnsharpened;
-  floatColorDepth=args.params.format[1]==wfLiteFloatColorDepth;
+  flexible=args.params.format[2]==wfLite::capability;
 #endif
 #ifdef WF_FSR412_LITE
   persistent=args.params.reserved==wfMapAccepted;
@@ -201,6 +291,9 @@ class DllNativeTransport {
 #endif
   try{
    need(wfFsr4MatchesModel(args.modelVersion),"FSR provider/native model mismatch");
+#ifdef WF_FSR412_PACKED_INPUT
+   need(flexible && persistent,"matching Lite Metal library required");
+#endif
    installQueueObserver();
   }catch(...){args.op=2;call(nullptr,&args);throw;}
   initialized=true;owner=this;
@@ -218,37 +311,58 @@ public:
  ~DllNativeTransport(){
   std::lock_guard<std::mutex> lock(ownerMutex);
   if(!initialized){if(module)FreeLibrary(module);return;}
-  try{finishPrevious();if(queueTable){DWORD protection,old;need(VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&protection)!=0,"restore queue access");queueTable[10]=originalExecute;need(VirtualProtect(queueTable+10,sizeof(void*),protection,&old)!=0,"restore queue protection");DllNativeSplit::queueOriginal=nullptr;}
+  try{finishPrevious(true);}catch(...){puts("BRIDGE_TRANSPORT_TEARDOWN_DEGRADED completion failure");}
+  restoreQueue();
+  try{
    args.op=2;need(call(nullptr,&args)==0&&args.completed,"native close");
    // Release all Metal views before their backing D3D12 allocations.
    if(mapped)unmapFrame(true);
-   for(auto r:inputs)if(r)r->Release();if(output)output->Release();if(module)FreeLibrary(module);owner=nullptr;
-   }catch(...){puts("BRIDGE_TRANSPORT_TEARDOWN_DEGRADED reason=exception_during_teardown (was ExitProcess(84); restoring queue hook and unloading helper best-effort)");try{if(queueTable){DWORD p,o;VirtualProtect(queueTable+10,sizeof(void*),PAGE_READWRITE,&p);queueTable[10]=originalExecute;VirtualProtect(queueTable+10,sizeof(void*),p,&o);DllNativeSplit::queueOriginal=nullptr;}}catch(...){}try{if(call){args.op=2;call(nullptr,&args);}}catch(...){}if(module)FreeLibrary(module);owner=nullptr;}
+   for(auto r:inputs)if(r)r->Release();if(output)output->Release();
+  }catch(...){puts("BRIDGE_TRANSPORT_TEARDOWN_DEGRADED native close failure");}
+  if(module)FreeLibrary(module);
+  owner=nullptr;
  }
  bool record(ID3D12GraphicsCommandList* list,const LabNativeFramePacket& packet){
   std::lock_guard<std::mutex> lock(ownerMutex);
-  if(!output&&!planCopies(packet))return false;
-  if(!initialize())return false;
-#ifdef WF_FSR412_PACKED_INPUT
-  if(!packet.params.reserved&&!unsharpened)return false;
-  if(packet.params.format[0]==DXGI_FORMAT_R16G16B16A16_FLOAT&&
-     packet.params.format[1]==DXGI_FORMAT_R32G8X24_TYPELESS&&!floatColorDepth)return false;
-#endif
-  if(split&&split->abandoned){historyValid=false;finishPrevious();}
-  if(split&&!split->submitted)return false;
-  finishPrevious();
+  if(nativeFailed.load() || (!output&&!planCopies(packet)))return false;
+  if(!initialized){
+   try {if(!initialize())return false;}
+   catch(const std::exception& e){nativeFailed.store(true);fprintf(stderr,"FSR4 transport unavailable: %s\n",e.what());return false;}
+  }
+  if(split && !split->submitted && !split->abandoned)return false;
+  if(split && split->abandoned)historyValid=false;
+  try {finishPrevious();}
+  catch(const std::exception& e){
+   nativeFailed.store(true);
+   fprintf(stderr,"FSR4 previous frame unavailable: %s\n",e.what());
+   return false;
+  }
+  // The queue callback can fail while this thread is waiting on the fence.
+  if(nativeFailed.load())return false;
   if(!output){
-   for(unsigned i=0;i<4;++i){
-    const bool constant=i==3&&!packet.resources[i];
-    inputs[i]=buffer(capacities[i],constant?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_READBACK);
-    if(constant){
-     void* value=nullptr;D3D12_RANGE noRead{};
-     check(inputs[i]->Map(0,&noRead,&value),"default exposure map");
-     memset(value,0,capacities[i]);*static_cast<uint16_t*>(value)=0x3c00;
-     D3D12_RANGE written{0,2};inputs[i]->Unmap(0,&written);
+   try {
+    for(unsigned i=0;i<4;++i){
+     const bool constant=i==3&&!packet.resources[i];
+     inputs[i]=buffer(capacities[i],constant?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_READBACK);
+     if(constant){
+      void* value=nullptr;D3D12_RANGE noRead{};
+      check(inputs[i]->Map(0,&noRead,&value),"default exposure map");
+      memset(value,0,capacities[i]);*static_cast<uint16_t*>(value)=0x3c00;
+      D3D12_RANGE written{0,2};inputs[i]->Unmap(0,&written);
+     }
     }
+    output=buffer(capacities[4],D3D12_HEAP_TYPE_UPLOAD);
+    // Map persistent buffers before recording anything on the game list.
+    // The callback still refreshes pitches after copying the frame params.
+    if(persistent)mapFrame();
+   }catch(const std::exception& e){
+    nativeFailed.store(true);
+    fprintf(stderr,"FSR4 transport allocation unavailable: %s\n",e.what());
+    if(mapped)unmapFrame(false);
+    for(auto& r:inputs){if(r)r->Release();r=nullptr;}
+    if(output){output->Release();output=nullptr;}
+    return false;
    }
-   output=buffer(capacities[4],D3D12_HEAP_TYPE_UPLOAD);
   }
   // The preceding submission is complete. Reuse the same pinned
   // allocations on a preset change only if every new footprint fits.
@@ -257,8 +371,8 @@ public:
    const auto& old=descriptions[i];
    if(desc.Width!=old.Width||desc.Height!=old.Height||desc.Format!=old.Format){
     if(!planCopies(packet))return false;
-    // Logical resizes already set packet.params.reset. A compatible change
-    // of color storage or row padding leaves the same scene history valid.
+    // The PE validates history continuity independently of row padding,
+    // physical resource extents and equivalent color encodings.
     break;
    }
   }
@@ -286,9 +400,15 @@ public:
 #ifdef WF_FSR412_TRANSFER_STAMPS
    stamps.returned=DllNativeSplit::CpuTimes::now();
 #endif
-   bool ok=!args.pending&&!rc&&args.completed&&args.validated;
-   if(!persistent)unmapFrame(ok);
-   if(!ok){printf("FAIL DLL_NATIVE rc=%d detail=%s (upscaled frame skipped, process continues)\n",rc,args.error);return;}
+   if(args.pending||rc||!args.completed||!args.validated){
+    nativeFailed.store(true);
+    const bool copied=wfLiteRecovery::copyColor(args);
+    if(!persistent&&!args.pending)unmapFrame(copied);
+    fprintf(stderr,"FAIL DLL_NATIVE rc=%d pending=%u recovery=%s next=original detail=%.256s\n",
+            rc,args.pending,copied?"nearest":"unavailable",args.error);
+    return;
+   }
+   if(!persistent)unmapFrame(true);
 #ifdef WF_FSR412_TRANSFER_STAMPS
    stamps.unmapped=DllNativeSplit::CpuTimes::now();
 #endif

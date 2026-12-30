@@ -10,13 +10,21 @@ from unittest.mock import patch
 import triplet
 
 
+class DisplayTests(unittest.TestCase):
+    def test_bounds(self):
+        for size in ((1280, 720), (1366, 768), (3440, 1440), (3840, 2160)):
+            self.assertTrue(triplet.supported_display(*size))
+        for size in ((1278, 720), (1280, 702), (1921, 1080), (1920, 1081), (3842, 2160)):
+            self.assertFalse(triplet.supported_display(*size))
+
+
 class TripletTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.folder = Path(work.name)
         self.manifest = self.folder / 'triplet.json'
-        size = patch.object(triplet, 'SIZE', (2, 1))
+        size = patch.object(triplet, 'supported_display', lambda w, h: (w, h) == (2, 1))
         size.start()
         self.addCleanup(size.stop)
         self.fixture()

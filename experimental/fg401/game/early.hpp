@@ -37,6 +37,7 @@ inline void recordEarly(Session& s,ID3D12Resource* target) {
         e.calibrated=false;
         return;
     }
+#if !defined(WF_FG_PACKED_ASSETS) || !defined(WF_FG402_CUBE)
     // This is the last optional step. A successful query registers the
     // command list with AMD. A recording error after that cannot be retried.
     ffxQueryDescFrameGenerationSwapChainInterpolationCommandListDX12 list{};
@@ -47,12 +48,18 @@ inline void recordEarly(Session& s,ID3D12Resource* target) {
         e.calibrated=false;
         return;
     }
-    e.id=id;
     e.registered=true;
+#endif
+    e.id=id;
     e.recording=true;
     const auto rc=dispatch(&bridge.context,&fg.header);
     e.recording=false;
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    if(!rc && s.failed.load() && !e.registered)return;
+    need(!rc && e.registered && s.trial.pending.load(),"early dispatch failed");
+#else
     need(!rc && s.trial.pending.load()==fg.commandList,"early dispatch failed");
+#endif
     e.start=start;e.end=inputUs();
     ++e.recorded;
 }

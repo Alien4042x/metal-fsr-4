@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import plistlib
+import re
 import subprocess
 import tempfile
 
@@ -20,6 +21,13 @@ MSL='aa5bd0b4faeb157701e5d4937cd3f5a4e1ecdfa5f232d0493c97b7e6707f6cc3'
 def opaque(src):
     need(digest(src)==MSL and src.count(b'rw_rcas_output.write(')==4 and
          src.count(b').xyzz, uint2(')==4,'unverified RCAS output')
+    # A 16x16 RCAS tile can cross the last row or column (e.g. 1080p).
+    # Guard each of its four writes independently, preserving the SDK filter.
+    def guard(match):
+        position=match[2]
+        return (b'if (all(uint2('+position+b') < uint2(rw_rcas_output.get_width(), rw_rcas_output.get_height()))) ' + match[1])
+    src,count=re.subn(rb'(rw_rcas_output.write\(.*?, uint2\((_\d+)\)\);)',guard,src)
+    need(count==4,'unrecognised RCAS tile')
     return src.replace(b'rw_rcas_output.write(',b'rw_rcas_output.write(float4(').replace(
         b').xyzz, uint2(',b'), 1.0f), uint2(')
 
@@ -109,6 +117,7 @@ def build(out,kcd=False,stamps=False,sdk240=None,*,packed_input=False,assets=BAS
     out=out.resolve()
     need(not motion_probe or (kcd and packed_input),'--motion-probe requires --kcd --packed-input')
     if packed_input:
+        need(winograd,"the packed game adapter requires --winograd for variable extents")
         need(kcd and out not in ((BASE/'kcd').resolve(),(BASE/'cube').resolve()),
              'packed inputs require --kcd and a private --out')
     if stamps:

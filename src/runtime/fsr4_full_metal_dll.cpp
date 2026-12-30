@@ -18,6 +18,8 @@ extern "C" __declspec(dllexport) int WINAPI LabFullFrame(const wchar_t* path,Ful
  if(!handles[1])return 14;
  LONG rc=call(handles[1],0,a);
  if(a->pending)return 15;
- if(a->op==2||rc){LONG unload=query(GetCurrentProcess(),&handles[0],1004,nullptr,0,nullptr);handles[0]=handles[1]=0;if(unload)return 16;}
+ // A failed frame can still own pinned Metal views. Keep op=2 available
+ // so the transport can release them before unmapping its D3D12 buffers.
+ if(a->op==2||(rc&&a->op!=1)){LONG unload=query(GetCurrentProcess(),&handles[0],1004,nullptr,0,nullptr);handles[0]=handles[1]=0;if(unload)return 16;}
  return rc?17:0;
 }

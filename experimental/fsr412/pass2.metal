@@ -37,7 +37,7 @@ inline simdgroup_half8x8 quantize(simdgroup_float8x8 m, float lower) {
 
 kernel void fsr4_model_v07_fp8_no_scale_pass2(device char2* ScratchBuffer [[buffer(0)]], device const int2* InitializerBuffer [[buffer(1)]], constant TensorSizes& CsTensorSizes [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
 #if WINOGRAD
-    // Two 16x2 strips. All 360 input rows belong to complete pairs.
+    // Two 16x2 strips. The border pass clears any inactive row in the final pair.
 #else
     // Two 32-lane SIMD groups process 32 pixels each in a single row.
 #endif

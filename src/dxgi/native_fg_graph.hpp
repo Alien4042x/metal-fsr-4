@@ -25,19 +25,7 @@ struct Graph {
     void release() {
         auto& t = trial;
         clearRecording();
-        t.invoke(2);
-        if (t.mappedRead) t.views.direct->Unmap(0,nullptr);
-        t.mappedRead = t.mappedWrite = nullptr;
-        t.firstWeights = {};
-        {
-            std::lock_guard<std::mutex> lock(t.views.guard);
-            t.views.views.clear();
-            t.views.uploads.clear();
-            t.views.direct.Reset();
-        }
-        need(!t.query(GetCurrentProcess(),&t.handles[0],1004,nullptr,0,nullptr),"close Metal library");
-        t.handles[0]=t.handles[1]=0;
-        t.sequence=t.current=0;
+        t.releaseGraph();
         for(auto& record:prepared) record={};
         owner=nullptr;
     }
@@ -58,7 +46,6 @@ struct Graph {
         for(auto& pipeline:metalFgShaderCache::pipelines) pipeline.store(nullptr);
         t.loadNative(path);
         owner=key;
-        std::fprintf(stderr,"FG_NATIVE_BEGIN output=3440x1440\n");
         return true;
     }
 
@@ -172,6 +159,17 @@ extern "C" __declspec(dllexport) BOOL WINAPI WfFgBeginNativeGraph(
         std::fprintf(stderr,"FG_NATIVE_FAILED init=%s\n",e.what());
         return FALSE;
     }
+}
+
+// Keep the legacy entry point for older loaders and for queue discovery.
+// The new loader also requires this export before selecting the ML provider.
+extern "C" __declspec(dllexport) BOOL WINAPI WfFgBeginNativeGraphForDisplay(
+    void* owner,ID3D12Device* device,ID3D12CommandQueue* queue,const wchar_t* path,
+    UINT width,UINT height) noexcept {
+    if (!tail401::supportsDisplay(width,height) || !WfFgBeginNativeGraph(owner,device,queue,path))
+        return FALSE;
+    std::fprintf(stderr,"FG_NATIVE_BEGIN output=%ux%u\n",width,height);
+    return TRUE;
 }
 
 extern "C" __declspec(dllexport) ffxReturnCode_t WINAPI WfFgDispatchNativeGraph(

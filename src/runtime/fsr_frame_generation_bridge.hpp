@@ -191,7 +191,16 @@ struct FrameGenerationBridge {
   if(p->isGeneratedFrame)++self.generatedCallbacks;else ++self.realCallbacks;
   return FFX_API_RETURN_OK;
  }
- static ffxReturnCode_t generate(ffxDispatchDescFrameGeneration* p,void* user){auto& self=*static_cast<FrameGenerationBridge*>(user);auto rc=self.dispatch(&self.context,&p->header);if(rc!=0)++self.callbackFailures;else self.generatedCallbacks.fetch_add(p->numGeneratedFrames);auto report=++self.dispatchReports;if(rc!=0||report<=4||report%120==0)printf("FG_CALLBACK_DISPATCH frame=%llu rc=%u count=%u\n",(unsigned long long)p->frameID,unsigned(rc),p->numGeneratedFrames);return rc;}
+ static ffxReturnCode_t generate(ffxDispatchDescFrameGeneration* p,void* user){
+  auto& self=*static_cast<FrameGenerationBridge*>(user);
+  auto rc=self.dispatch(&self.context,&p->header);
+  // The SDK inspects the count even if it drops a failed command list.
+  if(rc!=0){p->numGeneratedFrames=0;++self.callbackFailures;}
+  else self.generatedCallbacks.fetch_add(p->numGeneratedFrames);
+  auto report=++self.dispatchReports;
+  if(rc!=0||report<=4||report%120==0)printf("FG_CALLBACK_DISPATCH frame=%llu rc=%u count=%u\n",(unsigned long long)p->frameID,unsigned(rc),p->numGeneratedFrames);
+  return rc;
+ }
  // Switch only at a preparation boundary, after the previous presents drain.
  // Keep the old context until the replacement has been created and verified.
  bool selectCameraProvider(bool cameraAvailable){
@@ -269,11 +278,15 @@ struct FrameGenerationBridge {
   cfg.presentCallback=diagnosticPresent;cfg.presentCallbackUserContext=diagnosticUser;cfg.generationRect={0,0,int(W),int(H)};cfg.frameID=frames;
   cfg.allowAsyncWorkloads=asyncWorkloads;
   auto rc=configure(&context,&cfg.header);printf("FG_CONFIG frame=%u rc=%u enabled=%u\n",frames,unsigned(rc),unsigned(enabled));need(rc==0,"FG configure");
+  // Configure has already changed the swapchain. Even a failed first
+  // Prepare must leave disable() able to drain and turn it off.
+  const bool wasEnabled=enabledLast;
+  enabledLast=enabled;
   if(enabled){
-   pre.header.type=FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;pre.frameID=frames;pre.reset=pre.reset||!enabledLast;
+   pre.header.type=FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;pre.frameID=frames;pre.reset=pre.reset||!wasEnabled;
    rc=dispatch(&context,&pre.header);printf("FG_PREPARE frame=%u rc=%u\n",frames,unsigned(rc));need(rc==0,"FG prepare");
   }
-  enabledLast=enabled;++frames;
+  ++frames;
  }
  // Explicit compatibility path: no fabricated world-camera data. The provider
  // is still AMD 3.1.6; only its documented legacy input descriptor is used.

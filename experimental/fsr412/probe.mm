@@ -2,12 +2,13 @@
 #include "encoder.hpp"
 #include <mach-o/dyld.h>
 using namespace fsr412;
+constexpr unsigned W=3440,H=1440;  // Historical comparison fixture
 
 struct Test : Encoder {
     id<MTLCommandQueue> queue;
     Buffer control;
     Test(id<MTLDevice> dev, NSString *dir, NSDictionary *graph, Pipelines pipes, unsigned rw, unsigned rh)
-        : Encoder(dev,dir,graph,pipes,rw,rh) {
+        : Encoder(dev,dir,graph,pipes,rw,rh,W,H) {
         queue = [dev newCommandQueue];
         check(queue != nil, @"No GPU queue");
         // Negative control only. Keep the first pass, input and dispatch fixed.

@@ -32,6 +32,9 @@ NOTICES = {Path('LICENSE'), Path('licenses/AMD-SDK-2.4.0.md'),
            *(p.relative_to(ROOT) for p in (ROOT / 'licenses').glob('*.txt'))}
 PAYLOAD = FILES | NOTICES | {Path('README.md')}
 LAYOUT = 'metal-fsr4-combined-1'
+# Provider versions remain unchanged when the Wine adapters change. Keep the
+# minimum compatible integration revision in sync with Hedera's staging check.
+REVISION = 2
 # The verified input is the shader set, independent of the ZIP's wrapper and PE files.
 SHADERS = '4d4be3fda23358b6109e672b88adba2664c0656741d9681447a1a726e48ea1d0'
 
@@ -78,11 +81,13 @@ def check_shaders(metal, dxil):
             'Unexpected FG shader set')
 
 
-def check_embedded(directory):
+def check_embedded(directory, *, allow_previous=False):
     assets = plistlib.loads(sections(directory / FSR_LIB)[b'__fsr_assets'])
     graph = json.loads(assets['matrix/graph.json'])
     require(graph['sdk'] == LOCK['commit'] and graph['networks']['lite']['id'] == 'FSR4L-i8'
             and graph.get('winograd') and assets['cube/rcas.metal'], 'Unexpected upscaler graph')
+    require(allow_previous or graph.get('active_extents') == 1,
+            'Obsolete fixed-resolution Lite graph. Rebuild the combined package.')
     checks = {f'matrix/{k}.metal': mod['msl_sha256'] for k, mod in graph['modules'].items()
               if 'msl_sha256' in mod}
     require(len(checks) == 14, 'Missing upscaler shaders')
@@ -90,7 +95,14 @@ def check_embedded(directory):
         checks[f'matrix/{mode}.bin'] = graph['networks']['lite'][mode]['initializer_sha256']
     for name, digest in checks.items():
         require(hashlib.sha256(assets[name]).hexdigest() == digest, f'Invalid embedded {name}')
-    fg_shaders(sections(directory / FG_LIB))
+    embedded = sections(directory / FG_LIB)
+    fg_shaders(embedded)
+    if not allow_previous:
+        require(embedded.get(b'__fg_abi') == struct.pack('<II', 4, 2368),
+                'Obsolete FG bridge. Rebuild metal-fg.dylib with the dispatch schedule.')
+        entry = b'WfFgBeginNativeGraphForDisplay\0'
+        for path in (FG / 'dxgi.dll', WINE / ARCHES[0] / LOADER, WINE / ARCHES[0] / GENERATOR):
+            require(entry in (directory / path).read_bytes(), f'Missing FG display support in {path}')
 
 
 def fg_shaders(embedded):
@@ -136,7 +148,7 @@ def check_dll(path, builtin):
         require(b'WfCubeEnableTranslatedFp8\0' in data, 'Missing matrix adapter')
 
 
-def verify(directory):
+def verify(directory, *, allow_previous=False):
     require(directory.is_dir() and not directory.is_symlink(), f'Missing or linked package: {directory}')
     files = set()
     allowed_dirs = {d for p in PAYLOAD for d in p.parents}
@@ -153,6 +165,7 @@ def verify(directory):
     meta = json.loads((directory / 'manifest.json').read_text())
     hashes = {str(p): sha(directory / p) for p in PAYLOAD}
     require(meta['layout'] == LAYOUT and meta['files'] == hashes, 'Package digest mismatch')
+    require(allow_previous or meta.get('revision') == REVISION, 'Obsolete Metal FSR package revision')
     require(meta['sdk'] == LOCK['sdk'] and meta['upscaler'] == LOCK['upscale_model']
             and meta['frame_generation'] == LOCK['frame_generation_provider'], 'Unexpected SDK metadata')
     for rel in FILES:
@@ -167,7 +180,7 @@ def verify(directory):
             'Incorrect AMD FG provider')
     require(hashes[str(WINE / ARCHES[0] / GENERATOR)] != hashes[str(WINE / ARCHES[0] / LOADER)],
             'FG forwarder and loader must be distinct')
-    check_embedded(directory)
+    check_embedded(directory, allow_previous=allow_previous)
     hashes['manifest.json'] = sha(directory / 'manifest.json')
     with ZipFile(directory / ARCHIVE) as archive:
         require(sorted(archive.namelist()) == sorted(hashes), 'ZIP entries differ from the package')
@@ -235,7 +248,7 @@ def compile_files(work, stage, config):
                     '-luuid'], check=True)
 
 
-def finish(stage):
+def prepare_manifest(stage):
     # Keep launch policy independent of executable names, even in linked helpers.
     for path in (FG / 'dxgi.dll', WINE / ARCHES[0] / LOADER, WINE / ARCHES[0] / GENERATOR):
         blob = (stage / path).read_bytes().lower()
@@ -247,14 +260,68 @@ def finish(stage):
         src = SDK / 'docs/license.md' if rel.name == 'AMD-SDK-2.4.0.md' else ROOT / rel
         shutil.copyfile(src, path)
     shutil.copyfile(ROOT / 'docs/install.md', stage / 'README.md')
-    manifest = dict(layout=LAYOUT, sdk=LOCK['sdk'], upscaler=LOCK['upscale_model'],
+    manifest = dict(layout=LAYOUT, revision=REVISION, sdk=LOCK['sdk'], upscaler=LOCK['upscale_model'],
                     frame_generation=LOCK['frame_generation_provider'],
                     files={str(p): sha(stage / p) for p in sorted(PAYLOAD)})
     (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+
+
+def finish(stage):
+    prepare_manifest(stage)
     with ZipFile(stage / ARCHIVE, 'x', compression=ZIP_DEFLATED) as archive:
         for path in sorted(PAYLOAD | {Path('manifest.json')}):
             archive.write(stage / path, str(path))
     verify(stage)
+
+
+def check_fg_extents(work):
+    for test in ('game/test_extent', 'tail/test_schedule'):
+        exe = work / Path(test).name
+        subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                        '-DWF_FG_PACKED_ASSETS', '-DWF_FG402_CUBE',
+                        ROOT / f'experimental/fg401/{test}.cpp', '-o', exe], check=True)
+        subprocess.run([exe], check=True)
+
+
+def check_lite_recovery(work):
+    exe = work / 'test_recovery'
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    ROOT / 'experimental/fsr412/test_recovery.cpp', '-o', exe], check=True)
+    subprocess.run([exe], check=True)
+
+
+def check_lite_gpu(stage, work):
+    # Only run a library just built from source, never an input or existing ZIP.
+    test = ROOT / 'experimental/fsr412/verify_extents.py'
+    native = work / 'verify-lite.dylib'
+    with ZipFile(stage / ARCHIVE) as package:
+        native.write_bytes(package.read(str(FSR_LIB)))
+    require(sha(native) == sha(stage / FSR_LIB), 'Lite ZIP library mismatch')
+    candidates = [os.environ.get('FSR_TEST_PYTHON')] if os.environ.get('FSR_TEST_PYTHON') else [
+        sys.executable, '/usr/bin/python3']
+    python = next((p for p in candidates if Path(p).is_file() and subprocess.run(
+        [p, '-B', '-c', 'import numpy'], stderr=subprocess.DEVNULL).returncode == 0), None)
+    require(python, 'Set FSR_TEST_PYTHON to a Python interpreter with NumPy for Metal tests.')
+    print('Checking packaged Lite on Metal with fixed and changing render sizes...', flush=True)
+    run = subprocess.run([python, '-B', test, native], capture_output=True, timeout=180)
+    require(run.returncode == 0, 'Metal validation failed: '+run.stderr[-1400:].decode(errors='replace'))
+    check_lite_report(json.loads(run.stdout))
+
+
+def check_lite_report(report):
+    expected = {'1280x702', '1280x720', '1366x768', '1920x1080', '1920x1200',
+                '2560x1440', '2560x1600', '3440x1440', '3840x2160'}
+    require(expected <= report.keys() and all(row['frames'] >= 28 and row['history'] and
+            row['depth_edges'] and row['output_resize'] and
+            row['sharpening'] and row['rejected'] >= 5 and len(set(map(tuple,row['dynamic']))) >= 3
+            for row in report.values()), 'Incomplete GPU coverage')
+    require(report['1280x720']['layouts'] == 36, 'Missing format or depth orientation coverage')
+    exposure = report['1280x720'].get('exposure_drs', {})
+    require(exposure.get('frames') == 18 and exposure.get('formats') == [54, 41, 2]
+            and exposure.get('equivalent_gain') is True
+            and set(exposure.get('sensitive_to', [])) == {'exposure', 'preExposure', 'history'},
+            'Incomplete exposure and dynamic resolution coverage')
+    print(f"Verified {sum(row['frames'] for row in report.values())} frames across {len(report)} outputs.")
 
 
 def destinations(config):
@@ -277,7 +344,7 @@ def publish(stage, targets):
         for dest in targets:
             require(not dest.is_symlink(), f'Refusing linked output: {dest}')
             if dest.exists():
-                verify(dest)
+                verify(dest, allow_previous=True)
             tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=dest.parent, prefix='.fsr-stage-')))
             shutil.copytree(stage, tmp / 'next')
             verify(tmp / 'next')
@@ -316,8 +383,11 @@ def main():
         with tempfile.TemporaryDirectory(dir=LOCAL, prefix='release-') as name:
             work = Path(name)
             stage = work / 'package'
+            check_fg_extents(work)
+            check_lite_recovery(work)
             compile_files(work, stage, config)
             finish(stage)
+            check_lite_gpu(stage, work)
             publish(stage, targets)
     reference = verify(targets[0])
     for path in targets[1:]:
@@ -330,5 +400,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, KeyError, BadZipFile, struct.error, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, BadZipFile, struct.error, subprocess.SubprocessError) as error:
         sys.exit(f'Release failed: {error}')

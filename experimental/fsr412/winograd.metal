@@ -1,6 +1,6 @@
 // Winograd F(2x2, 3x3). Each lane holds two channels per 8-wide fragment.
 // Input points at the first padded texel of a 4x4 patch. Stride counts char2.
-// Pass 1 masks top/left, pass 2 uses the padded tensor, POST masks all edges.
+// Pass 1 and POST mask all edges. Pass 2 uses the padded tensor.
 struct WinogradQuad {
     half2 center[4][2];
     float2 spatial[4][2];
@@ -15,7 +15,7 @@ inline simdgroup_half8x8 winogradPair(half2 v) {
 
 template<uint Stride, bool TopLeft, bool BottomRight>
 inline WinogradQuad winograd16(const device char2* input, constant half2* filters,
-                               uint x, uint y, uint lane) {
+                               uint x, uint y, uint lane, uint2 extent=uint2(0)) {
     // Eight 2x2 output quads per SIMD group. All 16 signed input
     // channels are split across two 8-wide SIMD matrix fragments.
     WinogradQuad result;
@@ -29,7 +29,7 @@ inline WinogradQuad winograd16(const device char2* input, constant half2* filter
             for (uint x0 = 0; x0 < 4; ++x0) {
                 const uint addr = y0 * Stride + x0 * 8 + k * 4;
                 const bool valid = (!TopLeft || (x + x0 > 0 && y + y0 > 0)) &&
-                                   (!BottomRight || (x + x0 <= 1720 && y + y0 <= 720));
+                                   (!BottomRight || (x + x0 <= extent.x && y + y0 <= extent.y));
                 d[x0] = valid ? half2(input[addr]) : half2(0);
             }
             if (y0 == 1 || y0 == 2) {

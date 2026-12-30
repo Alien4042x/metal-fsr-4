@@ -1,15 +1,20 @@
 #pragma once
 #include <stdint.h>
+#include "../../../src/runtime/fg402_extents.hpp"
 
-// Fixed ultrawide ML FG 4.0.1 dispatch shape, checked against every SDK call.
+// The offline 4.0.1 probes retain their reference dispatch shapes.
 namespace tail401 {
 constexpr unsigned first = 154, last = 188, count = last-first+1;
 constexpr unsigned earlyFirst = 2, earlyLast = 148, earlyCount = earlyLast-earlyFirst+1;
 constexpr uint64_t weightsSize = 10657152, constantSize = 1472;
 #ifdef WF_FG402_CUBE
-// Measured ML 4.0.2 raw UAV view for 3440 x 1440. Both sides must agree
-// on the physical allocation before Metal wraps the D3D12 mapping.
+// The ML 4.0.2 4K model has fixed physical tensor strides. Active dispatch
+// sizes vary independently of the raw UAV view and page-aligned backing.
+#ifdef WF_FG_PACKED_ASSETS
+constexpr uint32_t bridgeVersion = 4;
+#else
 constexpr uint32_t bridgeVersion = 3;
+#endif
 constexpr uint64_t scratchSize = 58397248, transfer = scratchSize;
 #else
 constexpr uint32_t bridgeVersion = 2;
@@ -100,12 +105,74 @@ constexpr Grid grid(unsigned pso) {
     if (pso&1) return {small?112u:221u,1,1};
     return small ? Grid{14,90,1} : Grid{27,180,1};
 }
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+// The provider owns the active dispatch sizes. Do not scale the historical
+// grid: even a smaller image may need MORE groups to clear its right border.
+constexpr bool translated(unsigned p) {
+    return (p>=earlyFirst && p<=earlyLast) || (p>=first && p<=last);
+}
+constexpr bool validDispatch(unsigned p,Grid g) {
+    if (!translated(p) || !g.x || !g.y) return false;
+    const auto reference=grid(p);
+    if (g.z!=reference.z) return false; // Channel partitions depend on weights only.
+    if (prefetch(p)) return g.x==reference.x && g.y==1;
+    if (reference.y==1) {
+        // Up to 33 right padding columns, one left column and two padded
+        // rows in the largest (960 x 540) tensor, at 32 points per group.
+        return g.y==1 && g.x<=((960+34)*2+540*34+31)/32;
+    }
+    // Bounds of the pinned 4K tensors in threadgroups. The SDK rounds
+    // the two stages independently. No 8K allocation is admitted here.
+    if (p>=first) {
+        if (p==154 || p==188) return g.x<=30 && g.y<=540;
+        if (p==156) return g.x<=15 && g.y<=270;
+        if (p==166) return g.x<=8 && g.y<=135;
+        if (p>=168 && p<=176) return g.x<=15 && g.y<=135;
+        return g.x<=30 && g.y<=270;
+    }
+    if (p==18) return g.x<=15 && g.y<=9;
+    if (p==83 || p==112) return g.x<=15 && g.y<=288;
+    if (p==8 || p==16 || p==110 || p==147) return g.x<=15 && g.y<=144;
+    if (p<=17 || p==54 || p==86 || p==88 || p==115 || p==117)
+        return g.x<=8 && g.y<=144;
+    if (p==81 || p==90 || p==108 || p==145) return g.x<=8 && g.y<=72;
+    if (p>=24 && p<=50) return g.x<=2 && g.y<=18;
+    if (p>=63 && p<=77) return g.x<=2 && g.y<=36;
+    if (p==20 || p==22 || p==52 || p==61 || p==79) return g.x<=4 && g.y<=36;
+    return g.x<=4 && g.y<=72;
+}
+// The first convolution of each stage uses a uint4 from the SDK's b1
+// buffer. One threadgroup covers 32 pixels of one row. The final pass
+// writes the same late-stage dimensions with a different constant slot.
+constexpr unsigned sizeSlot(unsigned p) {
+    return p==2 ? 2 : p==154 ? 73 : p==188 ? 90 : 0;
+}
+constexpr bool matchesTensor(unsigned p,Grid g,unsigned width,unsigned height) {
+    return sizeSlot(p) && width && height && width<=(p==2?256u:960u) &&
+           height<=(p==2?144u:540u) && g.x==(width+31)/32 && g.y==height && g.z==1;
+}
+struct Schedule {
+    Grid groups[last+1];
+    bool valid() const {
+        for(unsigned p=earlyFirst;p<=last;++p)
+            if(translated(p) && !validDispatch(p,groups[p]))return false;
+        return groups[first].x==groups[last].x && groups[first].y==groups[last].y;
+    }
+};
+#endif
 struct Args {
     uint32_t version, length, op, frame;
     uint64_t weights, constants, src, dst, size;
     double gpuMs;
     uint32_t completed, dispatched, mode, firstPass;
     double copyInMs, copyOutMs;
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    Schedule schedule;
+#endif
 };
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+static_assert(sizeof(Args)==2368 && sizeof(Schedule)==2268);
+#else
 static_assert(sizeof(Args)==96);
+#endif
 }

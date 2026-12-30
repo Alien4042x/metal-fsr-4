@@ -5,7 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 #include "dll_native_transport.hpp"
-#include "fsr4_model_presets.hpp"
+#include "fsr4_lite_contract.hpp"
 namespace {
 template<class T> struct Com {T* p=nullptr;~Com(){if(p)p->Release();}T** put(){return &p;}};
 constexpr uint32_t supportedFlags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
@@ -41,7 +41,12 @@ struct Fsr4D3D12Context::Impl {
  float previousJitterX=0,previousJitterY=0,previousExposure=0;
  bool resetNeeded=true;
  Impl(ID3D12Device* d,const ffxCreateContextDescUpscale& c):device(d),desc(c){
-  if(!d||(c.flags&~supportedFlags)||!c.maxUpscaleSize.width||!c.maxUpscaleSize.height||!c.maxRenderSize.width||!c.maxRenderSize.height||c.maxUpscaleSize.width>3440||c.maxUpscaleSize.height>1440||c.maxRenderSize.width>c.maxUpscaleSize.width||c.maxRenderSize.height>c.maxUpscaleSize.height)throw std::invalid_argument("native full frame context admission");
+#ifdef WF_FSR412_PACKED_INPUT
+  constexpr unsigned maxOutputW=wfLite::maxWidth,maxOutputH=wfLite::maxHeight;
+#else
+  constexpr unsigned maxOutputW=3440,maxOutputH=1440;
+#endif
+  if(!d||(c.flags&~supportedFlags)||!c.maxUpscaleSize.width||!c.maxUpscaleSize.height||!c.maxRenderSize.width||!c.maxRenderSize.height||c.maxUpscaleSize.width>maxOutputW||c.maxUpscaleSize.height>maxOutputH||c.maxRenderSize.width>c.maxUpscaleSize.width||c.maxRenderSize.height>c.maxUpscaleSize.height)throw std::invalid_argument("native full frame context admission");
   device->AddRef();desc.header.pNext=nullptr;
   transport=std::make_unique<DllNativeTransport>(device,c.maxUpscaleSize.width,c.maxUpscaleSize.height,
                                                 c.maxRenderSize.width,c.maxRenderSize.height);
@@ -56,8 +61,14 @@ struct Fsr4D3D12Context::Impl {
         if(!size.width||!size.height||size.width>desc.maxUpscaleSize.width||size.height>desc.maxUpscaleSize.height||
             !request.renderSize.width||!request.renderSize.height||request.renderSize.width>desc.maxRenderSize.width||request.renderSize.height>desc.maxRenderSize.height||
             request.renderSize.width>size.width||request.renderSize.height>size.height)return reject("unsupported logical extent");
+#ifdef WF_FSR412_PACKED_INPUT
+        const bool dynamic=desc.flags&FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+        if(!wfLite::frame(size.width,size.height,request.renderSize.width,request.renderSize.height,dynamic))
+            return reject("unsupported Lite viewport or render scale");
+#else
         if((desc.flags&FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION)||fsr4ModelForSize(size.width,size.height,request.renderSize.width,request.renderSize.height)==Fsr4ModelPreset::Unsupported)
             return reject("trained model unavailable for custom/dynamic scale; original provider required");
+#endif
         if(request.enableSharpening&&(!std::isfinite(request.sharpness)||request.sharpness<0||request.sharpness>1))
             return reject("invalid RCAS sharpness");
         if(!std::isfinite(request.preExposure)||request.preExposure<=0||!std::isfinite(request.jitterOffset.x)||!std::isfinite(request.jitterOffset.y)||
@@ -84,16 +95,8 @@ struct Fsr4D3D12Context::Impl {
         if(requested[2]!=DXGI_FORMAT_R16G16_FLOAT&&requested[2]!=DXGI_FORMAT_R32G32_FLOAT)return reject("motion copy format");
         if(requested[3]!=DXGI_FORMAT_R16_FLOAT&&requested[3]!=DXGI_FORMAT_R32_FLOAT&&requested[3]!=DXGI_FORMAT_R32G32B32A32_FLOAT)return reject("exposure copy format");
 #ifdef WF_FSR412_PACKED_INPUT
-        const bool floatDepthInput=(requested[0]==DXGI_FORMAT_R11G11B10_FLOAT || requested[0]==DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-            requested[1]==DXGI_FORMAT_R32G8X24_TYPELESS && requested[2]==DXGI_FORMAT_R16G16_FLOAT &&
-            requested[3]==DXGI_FORMAT_R32G32B32A32_FLOAT;
-        const bool standardInput=requested[0]==DXGI_FORMAT_R16G16B16A16_FLOAT &&
-            requested[1]==DXGI_FORMAT_R24G8_TYPELESS && requested[2]==DXGI_FORMAT_R16G16_FLOAT &&
-            requested[3]==DXGI_FORMAT_R16_FLOAT;
-        if ((!floatDepthInput && !standardInput) || size.width!=3440 || size.height!=1440 ||
-            !(desc.flags&FFX_UPSCALE_ENABLE_DEPTH_INVERTED) ||
-            (desc.flags&FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) ||
-            fsr4ModelForSize(size.width,size.height,request.renderSize.width,request.renderSize.height)==Fsr4ModelPreset::NativeAA)
+        if (!wfLite::layout(requested[0],requested[1],requested[2],requested[3]) ||
+            (desc.flags&FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION))
             return reject("unsupported FSR 4.1.2 Lite inputs; original provider required");
 #endif
         // maxRenderSize limits the logical viewport. The transport copies the
@@ -101,7 +104,12 @@ struct Fsr4D3D12Context::Impl {
 
   LabNativeFramePacket packet{};auto& a=packet.params;
   a.width=size.width;a.height=size.height;a.renderWidth=request.renderSize.width;a.renderHeight=request.renderSize.height;
-  a.reset=request.reset||resetNeeded||lastW!=size.width||lastH!=size.height||lastRW!=request.renderSize.width||lastRH!=request.renderSize.height;
+  a.reset=request.reset||resetNeeded||lastW!=size.width||lastH!=size.height;
+#ifdef WF_FSR412_PACKED_INPUT
+  if(dynamic) a.reset|=wfLite::ultra(lastW,lastRW)!=wfLite::ultra(size.width,request.renderSize.width);
+  else
+#endif
+    a.reset|=lastRW!=request.renderSize.width||lastRH!=request.renderSize.height;
 #ifndef WF_FSR412_LITE
   // Only Lite compensates the saved history using both pre-exposures.
   if(previousExposure!=request.preExposure)a.reset=true;
@@ -110,12 +118,12 @@ struct Fsr4D3D12Context::Impl {
   a.jx=request.jitterOffset.x;a.jy=request.jitterOffset.y;a.mvx=request.motionVectorScale.x/request.renderSize.width;a.mvy=request.motionVectorScale.y/request.renderSize.height;
   a.cx=(previousJitterX-a.jx)/request.renderSize.width;a.cy=(previousJitterY-a.jy)/request.renderSize.height;a.exposure=request.preExposure;
   a.reserved=request.enableSharpening?1:0;a.padding=request.enableSharpening?std::exp2(2.f*request.sharpness-2.f):0.f;
+#ifdef WF_FSR412_PACKED_INPUT
+  if(dynamic)a.reserved|=wfLite::dynamicBit;
+#endif
   for(unsigned i=0;i<5;++i){packet.resources[i]=resources[i];packet.states[i]=states[i];if(i<4)a.format[i]=requested[i];}
-  // The Scene callback validates its own resources/spans before submitting.
-  // E_INVALIDARG means pre-submit rejection; any execution failure terminates lab.
-  const HRESULT hr=transport->record(list,packet)?S_OK:E_INVALIDARG;
-  if(hr==E_INVALIDARG)return reject("native transport admission");
-  if(FAILED(hr))throw std::runtime_error("native failure after admission");
+  // Rejections before recording return control to the game's FSR.
+  if(!transport->record(list,packet))return reject("native transport admission");
   ++count;resetNeeded=false;lastW=size.width;lastH=size.height;lastRW=request.renderSize.width;lastRH=request.renderSize.height;
   previousJitterX=a.jx;previousJitterY=a.jy;previousExposure=request.preExposure;return true;
  }

@@ -2,6 +2,7 @@
 #include <cstring>
 #include <cwchar>
 #include <memory>
+#include "extent.hpp"
 
 namespace wfGame401 {
 inline void log(const char*,...);
@@ -11,7 +12,7 @@ inline void log(const char*,...);
 // Access is serialized by TailTrial::pending across recording and submission.
 class Triplet {
     enum Phase { Off, Armed, FirstPending, Next, PairPending } phase=Off;
-    static constexpr UINT width=3440,height=1440;
+    UINT width=0,height=0;
     static constexpr const wchar_t* names[]={L"previous.raw",L"generated.raw",L"current.raw",
                                               L"clean_previous.raw",L"clean_current.raw"};
     UINT slots=3;
@@ -54,7 +55,7 @@ class Triplet {
             default:return 0;
         }
     }
-    static bool valid(const D3D12_RESOURCE_DESC& d) {
+    bool valid(const D3D12_RESOURCE_DESC& d) const {
         return d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width==width && d.Height==height &&
                d.DepthOrArraySize==1 && d.MipLevels==1 && d.SampleDesc.Count==1 && pixelBytes(d.Format);
     }
@@ -141,6 +142,7 @@ class Triplet {
         return false;
     }
 public:
+    void close(){phase=Off;buffer.Reset();}
     Triplet() {
         auto n=GetEnvironmentVariableW(L"METAL_FG401_TRIPLET_DIR",base,MAX_PATH);
         if(!n)return;
@@ -165,6 +167,11 @@ public:
         auto* real=static_cast<ID3D12Resource*>(fg.presentColor.resource);
         auto* generated=static_cast<ID3D12Resource*>(fg.outputs[0].resource);
         auto rect=fg.generationRect;
+        if(first) {
+            if(!extent::display(rect.width,rect.height))return fail("display_size");
+            width=rect.width;
+            height=rect.height;
+        }
         if(!device || !tail || fg.numGeneratedFrames!=1 || !real || !generated || real==generated ||
            rect.left || rect.top || rect.width!=int(width) || rect.height!=int(height) ||
            fg.presentColor.state!=FFX_API_RESOURCE_STATE_PRESENT ||

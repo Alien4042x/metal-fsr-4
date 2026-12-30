@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include "fsr_fg_camera_input.hpp"
+#include "fg402_extents.hpp"
 #include "../bridge/fg_package.hpp"
 #include "../vendor/fsr-sdk/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 
@@ -17,7 +18,7 @@
 class FsrNativeFgUpgrade {
     using PrepareTranslation = BOOL(WINAPI*)(ID3D12Device*, HMODULE);
     using SetTranslationScope = BOOL(WINAPI*)(BOOL);
-    using BeginGraph = BOOL(WINAPI*)(void*, ID3D12Device*, ID3D12CommandQueue*, const wchar_t*);
+    using BeginGraph = BOOL(WINAPI*)(void*, ID3D12Device*, ID3D12CommandQueue*, const wchar_t*, UINT, UINT);
     using DispatchGraph = ffxReturnCode_t(WINAPI*)(void*, ffxContext*, const ffxDispatchDescHeader*);
     using EndGraph = void(WINAPI*)(void*);
 
@@ -100,7 +101,7 @@ class FsrNativeFgUpgrade {
         if (!helper) return;
         const auto prepare = reinterpret_cast<PrepareTranslation>(GetProcAddress(helper, "WfFgPrepareNativeTranslation"));
         const auto scope = reinterpret_cast<SetTranslationScope>(GetProcAddress(helper, "WfFgSetNativeTranslationScope"));
-        const auto begin = reinterpret_cast<BeginGraph>(GetProcAddress(helper,"WfFgBeginNativeGraph"));
+        const auto begin = reinterpret_cast<BeginGraph>(GetProcAddress(helper,"WfFgBeginNativeGraphForDisplay"));
         const auto dispatch = reinterpret_cast<DispatchGraph>(GetProcAddress(helper,"WfFgDispatchNativeGraph"));
         const auto end = reinterpret_cast<EndGraph>(GetProcAddress(helper,"WfFgEndNativeGraph"));
         // A translation-only DXGI would run all 191 passes in D3D12.
@@ -152,9 +153,8 @@ class FsrNativeFgUpgrade {
     }
 
     bool createMl(Context& state) {
-        // The embedded Metal dispatch grids and shared UAV are specific to
-        // this output size. Other resolutions keep the game's provider.
-        if (state.options.displaySize.width != 3440 || state.options.displaySize.height != 1440 ||
+        const auto display=state.options.displaySize;
+        if (!tail401::supportsDisplay(display.width,display.height) ||
             !state.gameQueue || !state.config.frameGenerationCallback) return false;
         if (!useBundled(state)) return false;
         TranslationScope scope(translated.scope);
@@ -184,7 +184,8 @@ class FsrNativeFgUpgrade {
         state.backend.header.pNext = &state.abi.header;
         state.options.header.pNext = &state.backend.header;
         const auto* allocator = state.allocator ? &*state.allocator : nullptr;
-        if (!beginGraph(&state, state.backend.device, state.gameQueue, metalPath.c_str())) return false;
+        if (!beginGraph(&state, state.backend.device, state.gameQueue, metalPath.c_str(),
+                        display.width,display.height)) return false;
         state.ownsGraph = true;
         if (translated.create(&state.ml, &state.options.header, allocator) || !state.ml) return false;
         ffxQueryGetProviderVersion actual{};

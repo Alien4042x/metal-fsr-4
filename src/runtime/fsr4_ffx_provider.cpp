@@ -100,6 +100,58 @@ std::vector<Version> versions(void* device) {
     if(original.query(nullptr,&q.header)!=FFX_API_RETURN_OK||count>capacity)return {};
     std::vector<Version> out;for(size_t i=0;i<count;++i)if(names[i])out.push_back({ids[i],names[i]});return out;
 }
+// The game's SDK cannot resolve our private ID. Let its default provider
+// answer global upscaler queries, keeping the caller's descriptor chain intact.
+ffxReturnCode_t queryUpscale(ffxQueryDescHeader* header) {
+    ffxCreateBackendDX12Desc backend{};
+    ffxCreateContextDescUpscaleVersion api{};
+    ffxApiHeader* chain=nullptr;
+    auto next=&chain;
+    for(auto p=header->pNext;p;p=p->pNext) {
+        if(p->type==FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12&&!backend.header.type) {
+            backend=*reinterpret_cast<const ffxCreateBackendDX12Desc*>(p);
+            *next=&backend.header;next=&backend.header.pNext;
+        } else if(p->type==FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION&&!api.header.type) {
+            api=*reinterpret_cast<const ffxCreateContextDescUpscaleVersion*>(p);
+            *next=&api.header;next=&api.header.pNext;
+        } else {
+            if(p->type!=FFX_API_DESC_TYPE_OVERRIDE_VERSION ||
+               reinterpret_cast<const ffxOverrideVersion*>(p)->versionId!=wfFsr4VersionId)break;
+            *next=p->pNext;
+            // These queries write through the output pointers in the copy.
+            auto forward=[&](auto query) {
+                query=*reinterpret_cast<const decltype(query)*>(header);
+                query.header.pNext=chain;
+                return original.query(nullptr,&query.header);
+            };
+            switch(header->type) {
+                case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE:
+                    return forward(ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode{});
+                case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE:
+                    return forward(ffxQueryDescUpscaleGetRenderResolutionFromQualityMode{});
+                case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT:
+                    return forward(ffxQueryDescUpscaleGetJitterPhaseCount{});
+                case FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET:
+                    return forward(ffxQueryDescUpscaleGetJitterOffset{});
+                case FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2:
+                    return forward(ffxQueryDescUpscaleGetGPUMemoryUsageV2{});
+                case FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS: {
+                    auto& out=*reinterpret_cast<ffxQueryDescUpscaleGetResourceRequirements*>(header);
+                    ffxQueryDescUpscaleGetResourceRequirements query{};
+                    query.header={header->type,chain};
+                    const auto rc=original.query(nullptr,&query.header);
+                    if(rc==FFX_API_RETURN_OK) {
+                        out.required_resources=query.required_resources;
+                        out.optional_resources=query.optional_resources;
+                    }
+                    return rc;
+                }
+            }
+            break;
+        }
+    }
+    return original.query(nullptr,header);
+}
 std::shared_ptr<State> find(ffxContext* context) {
     if(!context||!*context)return {};
     std::lock_guard<std::mutex> lock(contextsMutex);auto it=contexts.find(*context);return it==contexts.end()?nullptr:it->second;
@@ -239,11 +291,14 @@ extern "C" FFX_API_ENTRY ffxReturnCode_t ffxQuery(ffxContext* context,ffxQueryDe
             if(!q->outputCount)return FFX_API_RETURN_ERROR_PARAMETER;auto available=versions(q->device);
             if(available.empty())return original.query(context,header);
             for(const auto& v:available)if(v.id==wfFsr4VersionId)return FFX_API_RETURN_ERROR_PARAMETER;
-            const uint64_t capacity=*q->outputCount;*q->outputCount=available.size()+1;
-            if(!q->versionIds&&!q->versionNames)return FFX_API_RETURN_OK;
-            if(capacity<*q->outputCount)return FFX_API_RETURN_ERROR_PARAMETER;
+            const uint64_t capacity=*q->outputCount,total=available.size()+1;
+            if(!capacity||(!q->versionIds&&!q->versionNames)){*q->outputCount=total;return FFX_API_RETURN_OK;}
+            const uint64_t count=std::min(capacity,total);
+            *q->outputCount=count;
             if(q->versionIds)q->versionIds[0]=wfFsr4VersionId;if(q->versionNames)q->versionNames[0]=versionName;
-            for(size_t i=0;i<available.size();++i){if(q->versionIds)q->versionIds[i+1]=available[i].id;if(q->versionNames)q->versionNames[i+1]=available[i].name;}return FFX_API_RETURN_OK;}
+            for(size_t i=1;i<count;++i){if(q->versionIds)q->versionIds[i]=available[i-1].id;if(q->versionNames)q->versionNames[i]=available[i-1].name;}return FFX_API_RETURN_OK;}
+        if(!context&&original.enabled&&header->pNext&&(header->type&FFX_API_EFFECT_MASK)==FFX_API_EFFECT_ID_UPSCALE)
+            return queryUpscale(header);
         return original.nativeFg?original.nativeFg->queryGame(context,header):original.query(context,header);
     }catch(const std::bad_alloc&){return FFX_API_RETURN_ERROR_MEMORY;}catch(...){return FFX_API_RETURN_ERROR_RUNTIME_ERROR;}
 }

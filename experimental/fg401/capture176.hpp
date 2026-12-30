@@ -127,6 +127,17 @@ struct FgCapture176 {
   need(VirtualProtect(entry,sizeof(void*),old,&unused),"capture176 device protection");
  }
  void install(ID3D12Device* d){
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+  if(active==this){
+   auto** table=*reinterpret_cast<void***>(d);
+   need(table==metalFgShaderCache::hookedTable && table[18]==reinterpret_cast<void*>(&srv) &&
+        table[19]==reinterpret_cast<void*>(&uav) && table[24]==reinterpret_cast<void*>(&copy) &&
+        table[27]==reinterpret_cast<void*>(&create),"FG device observer changed");
+   device=d;increment=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+   need(increment!=0,"capture176 descriptor stride");
+   return;
+  }
+#endif
   need(!active&&metalFgShaderCache::hookedTable==*reinterpret_cast<void***>(d),"capture176 device");
   device=d;increment=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   need(increment!=0,"capture176 descriptor stride");

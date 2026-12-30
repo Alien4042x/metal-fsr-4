@@ -353,6 +353,11 @@ public:
 #endif
   capturedScene.store(nullptr,std::memory_order_release);
   disable();fg.drain();idle();releaseHudless();
+#if defined(WF_FG401_GAME) && defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+  // The graph and UI textures belong to the initial display. Keep the
+  // drained provider disabled until the swapchain matches it again.
+  if(test401){actualWidth=actualHeight=0;return;}
+#endif
 #ifdef WF_FG402_METALFX_LIVE
   // This route always uses the same fixed-size SDK context. Its feed rejects
   // other extents until the game returns to the supported mode.
@@ -364,10 +369,20 @@ public:
   }
   fg.enabledLast=false;
  }
+ void resized(){
+  DXGI_SWAP_CHAIN_DESC1 current{};
+  if(FAILED(inner->GetDesc1(&current)))current={};
+  desc=current;
+  fg.W=desc.Width;fg.H=desc.Height;
+#if defined(WF_FG401_GAME) && defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+  if(test401&&!wfGame401::extent::matches(startup401.profile,desc))
+   wfGame401::log("RESIZE action=original output=%ux%u format=%u",desc.Width,desc.Height,UINT(desc.Format));
+#endif
+ }
  ~Swap(){
 #ifdef WF_FG401_GAME
   startup401.finish();
-  if(test401)wfCamera401::stop(queue);
+  if(test401&&startup401.state)wfCamera401::stop(queue);
 #endif
   SdkScope scope;
   try {
@@ -394,6 +409,9 @@ public:
 #endif
     wfGame401::live.compare_exchange_strong(session,nullptr);
    }
+#endif
+#if defined(WF_FG401_GAME) && defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+   startup401.release();
 #endif
   }catch(const std::exception& e){
    fprintf(stderr,"FG_GAME_QUARANTINE cleanup=%s resources_retained_until_process_exit=1\n",e.what());
@@ -457,7 +475,21 @@ public:
   if(test401){
    sizeChanged=in.renderSize.width!=actualWidth || in.renderSize.height!=actualHeight;
    actualWidth=in.renderSize.width;actualHeight=in.renderSize.height;
-   if(!amdQueueCapture || !wfGame401::compatible(desc,in,mapped)){disable();return false;}
+   if(!amdQueueCapture || !wfGame401::compatible(desc,in,mapped,flags&FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION)){
+    disable();return false;
+   }
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+   // Check before activation too. A resize may complete while the provider
+   // for the original display is still warming up on its own thread.
+   if(!wfGame401::extent::matches(startup401.profile,desc)){disable();return false;}
+   for(auto* resource:{in.depth.resource,in.motionVectors.resource}){
+    const auto d=static_cast<ID3D12Resource*>(resource)->GetDesc();
+    if(d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize!=1 ||
+       d.SampleDesc.Count!=1 || d.Width<actualWidth || d.Height<actualHeight){
+     disable();return false;
+    }
+   }
+#endif
 #ifdef WF_FG401_CUBE_TIMING
    if(!wfGame401::bench::feed(queue)){disable();return false;}
 #endif
@@ -467,7 +499,12 @@ public:
    // The upscaler has already run. Bypass only interpolation, before
    // scheduling any HUD-less copy. disable() drains on the transition,
    // and the next enabled prepare resets both SDK history and generation.
-   if(resetWindow.originalOnly(in.reset)){
+   bool cut=in.reset;
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+   // Consecutive viewport changes have no stable pair to interpolate.
+   cut|=sizeChanged&&fg.context;
+#endif
+   if(resetWindow.originalOnly(cut)){
     capturedScene.store(nullptr,std::memory_order_release);
     disable();
     if(++heldFrames==1 || heldFrames%120==0)
@@ -683,7 +720,7 @@ public:
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
   if(wfHudTrace::edgeActive())wfHudTrace::invalidate(this);
 #endif
-  resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers(buffer_count, width, height, format, flags);if(SUCCEEDED(hr)){inner->GetDesc1(&desc);fg.W=desc.Width;fg.H=desc.Height;}return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
+  resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers(buffer_count, width, height, format, flags);if(SUCCEEDED(hr))resized();return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
  HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *target_mode_desc) override {DXGI_MODE_DESC modeFixed{};const DXGI_MODE_DESC* modeUse=target_mode_desc;if(target_mode_desc&&target_mode_desc->RefreshRate.Numerator&&target_mode_desc->RefreshRate.Numerator<=30u*target_mode_desc->RefreshRate.Denominator){modeFixed=*target_mode_desc;modeFixed.RefreshRate.Numerator=0;modeFixed.RefreshRate.Denominator=0;modeUse=&modeFixed;fprintf(stderr,"FG_REFRESH_CLAMP from=%u/%u to=auto (ResizeTarget)\n",target_mode_desc->RefreshRate.Numerator,target_mode_desc->RefreshRate.Denominator);}return inner->ResizeTarget(modeUse);}
  HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **output) override {return inner->GetContainingOutput(output);}
  HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) override {return inner->GetFrameStatistics(stats);}
@@ -713,7 +750,7 @@ public:
 #ifdef WF_FG_DIAGNOSTIC_CAPTURE
   if(wfHudTrace::edgeActive())wfHudTrace::invalidate(this);
 #endif
-  resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers1(buffer_count, width, height, format, flags, node_mask, present_queue);if(SUCCEEDED(hr)){inner->GetDesc1(&desc);fg.W=desc.Width;fg.H=desc.Height;}return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
+  resetContext();backbufferRtvs.clear();auto hr=inner->ResizeBuffers1(buffer_count, width, height, format, flags, node_mask, present_queue);if(SUCCEEDED(hr))resized();return hr;}catch(...){broken=true;return DXGI_ERROR_DEVICE_RESET;}}
  HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata) override {return inner->SetHDRMetaData(type, size, metadata);}
 };
 // The swapchain has been created before the game builds its RTVs. Observe
@@ -782,7 +819,10 @@ static bool createSwap(IDXGIFactory* factory,IUnknown* device,HWND hwnd,const DX
 #ifdef WF_FG401_GAME
   if(obj->test401){
    wfGame401::log("SWAP width=%u height=%u format=%u boundary=%u",desc->Width,desc->Height,UINT(desc->Format),unsigned(obj->amdQueueCapture));
-   if(!obj->amdQueueCapture||desc->Width!=3440||desc->Height!=1440||!originalFgLength)return false;
+   if(!obj->amdQueueCapture||!wfGame401::extent::display(desc->Width,desc->Height)||!originalFgLength)return false;
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+   obj->startup401.claim();
+#endif
   }
 #endif
 #ifdef WF_FG402_METALFX_LIVE

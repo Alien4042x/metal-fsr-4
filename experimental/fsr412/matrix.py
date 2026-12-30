@@ -39,6 +39,9 @@ def generate(base,out,stages,*,winograd=False):
     graph['stages']=sorted(stages)
     if winograd:
         graph['winograd']=list(WINOGRAD_STAGES)
+        # The imported dispatch list remains a reference for the offline probe.
+        # The game derives every active tensor, grid and halo from each display.
+        graph['active_extents']=1
     files={}
     transforms={STAGES[s]:importlib.import_module(s).transform for s in stages}
     for mode in ('standard','ultra'):

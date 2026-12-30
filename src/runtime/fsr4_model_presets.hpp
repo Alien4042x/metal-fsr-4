@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 // WineForge-Internal: fsr4/trained-model-preset-routing-v1.
-// Named scale ratios only. Custom/DRS require a separately qualified model.
+// Fixed presets only. The Lite adapter checks variable viewports separately.
 enum class Fsr4ModelPreset : unsigned { NativeAA, Quality, Balanced, Performance, UltraPerformance, Unsupported };
 inline const char* fsr4ModelName(Fsr4ModelPreset preset) {
     constexpr const char* names[]={"native","quality","balanced","performance","ultraperf"};
@@ -19,8 +19,8 @@ inline Fsr4ModelPreset fsr4ModelForSize(unsigned w,unsigned h,unsigned rw,unsign
             return Fsr4ModelPreset(i);
 #ifdef WF_FSR412_PACKED_INPUT
     // A rounded-up two-thirds scale followed by ceil can add a pixel to
-    // an exactly divisible axis. Restrict this to the fixed Lite output.
-    if(w==3440 && h==1440 && rw==(w*2+2)/3 && rh==h*2/3+1)
+    // an exactly divisible axis. Allow this on either axis for any output.
+    if(rw>=w*2/3 && rw<=w*2/3+1 && rh>=h*2/3 && rh<=h*2/3+1)
         return Fsr4ModelPreset::Quality;
 #endif
     return Fsr4ModelPreset::Unsupported;

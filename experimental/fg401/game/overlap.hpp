@@ -236,6 +236,14 @@ public:
                 std::chrono::duration_cast<std::chrono::microseconds>(entered.time_since_epoch()).count()};
     }
     bool failed()const{return poisoned.load(std::memory_order_acquire);}
+    void reopen(){
+        std::lock_guard<std::mutex> lock(lifecycle);
+        need(!thread.joinable()&&!busy&&!failed(),"unfinished FG worker");
+        // Keep epochs monotonic for outstanding pacing tickets.
+        stop.store(false);
+        serial=false;
+        owner=nullptr;
+    }
     bool post(TailTrial& t,ID3D12CommandQueue* q,UINT n,ID3D12CommandList*const* lists,uint64_t id){
         std::lock_guard<std::mutex> lock(lifecycle);
         auto& s=*t.split;
@@ -274,6 +282,12 @@ public:
         try {
             mark(0);
             execute(q,1,lists);
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+            if(s.privateHead){
+                ID3D12CommandList* prefix[]={s.privateHead};
+                execute(q,1,prefix);
+            }
+#endif
             mark(1);
             check(q->Signal(s.fence,1),"post head");
             check(q->Wait(cpu.Get(),epoch*2-1),"post early gate");

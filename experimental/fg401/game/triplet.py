@@ -1,4 +1,4 @@
-"""Verify an FG 4.0.1 triplet and report exact black or repeated RGB pixels before presentation."""
+"""Verify an FG triplet and report exact black or repeated RGB pixels before presentation."""
 import argparse
 import hashlib
 import json
@@ -7,7 +7,6 @@ from pathlib import Path
 import numpy as np
 
 
-SIZE = (3440, 1440)
 FRAMES = ('previous', 'generated', 'current')
 # DXGI_FORMAT values for RGBA8 / BGRA8 (including sRGB), RGB10A2 and RGBA16F.
 PIXEL_BYTES = {28: 4, 29: 4, 87: 4, 91: 4, 24: 4, 10: 8}
@@ -24,13 +23,17 @@ def unique_fields(pairs):
     return data
 
 
+def supported_display(width, height):
+    return 1280 <= width <= 3840 and 720 <= height <= 2160 and not ((width | height) & 1)
+
+
 def read_metadata(folder):
     data = json.loads((folder / 'triplet.json').read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
     fields = ('version', 'width', 'height', 'format', 'transfer', 'row_bytes',
               'previous_id', 'generated_id', 'current_id')
     check(isinstance(data, dict) and all(type(data.get(k)) is int for k in fields),
           'missing or non-integer metadata')
-    check(data['version'] == 1 and (data['width'], data['height']) == SIZE, 'unexpected version or size')
+    check(data['version'] == 1 and supported_display(data['width'], data['height']), 'unexpected version or size')
     check(0 <= data['previous_id'] < data['current_id'] < 2**64 - 1
           and data['previous_id'] + 1 == data['current_id'] == data['generated_id'],
           'incorrect frame IDs')

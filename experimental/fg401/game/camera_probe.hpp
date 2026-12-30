@@ -56,19 +56,21 @@ struct Probe {
     PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER deserialize=nullptr;
 };
 inline std::atomic<Probe*> active{nullptr};
+inline std::atomic<uint64_t> generation{0};
 inline thread_local bool insideObserver=false;
 inline constexpr GUID identity={0x35afa2ad,0x33b8,0x4403,{0x92,0xfa,0x33,0x76,0x89,0xf5,0xa0,0x46}};
 template<typename F> inline void with(F action)noexcept{
+    const auto session=generation.load(std::memory_order_acquire);
     auto* p=active.load(std::memory_order_acquire);
     if(!p||insideObserver)return;
     insideObserver=true;
     try{
         std::lock_guard<std::mutex> lock(p->guard);
-        if(active.load(std::memory_order_relaxed)==p){
+        if(active.load(std::memory_order_relaxed)==p && generation.load(std::memory_order_relaxed)==session){
             try{action(*p);}
-            catch(...){active.store(nullptr);p->uploads.clear();throw;}
+            catch(...){active.store(nullptr);p->uploads.clear();p->log("CAMERA disabled=exception admitted=0");}
         }
-    }catch(...){active.store(nullptr);p->log("CAMERA disabled=exception admitted=0");}
+    }catch(...){/* A stale callback must not disable the next window. */}
     insideObserver=false;
 }
 inline uint64_t token(Probe& p,Resource* r,bool create){
@@ -379,13 +381,12 @@ template<class Fn> inline bool patch(void** table,UINT slot,Fn& original,Fn repl
 inline void install(Device* d,Queue* q,Log log)noexcept{
     char option[2]{};
     if(!wfGame401::worldCamera()&&(GetEnvironmentVariableA("METAL_FG401_CAMERA_PROBE",option,2)!=1||option[0]!='1'))return;
+    // The method hooks stay installed. Each swapchain gets fresh camera
+    // history and bindings. Preserve the resource token counter across uses.
     static std::once_flag once;
+    static Probe p;
+    static void** observedDevice=nullptr;
     try{std::call_once(once,[&]{
-        static Probe p;
-        p.log=log;p.device=d;p.queue=q;p.live=wfGame401::worldCamera();
-        wchar_t folder[MAX_PATH]{};
-        auto n=GetEnvironmentVariableW(L"METAL_FG401_TRIPLET_DIR",folder,MAX_PATH);
-        if(n&&n<MAX_PATH)p.trigger=std::wstring(folder)+L"\\capture.trigger";
         HMODULE module=nullptr;
         const auto proc=GetProcAddress(GetModuleHandleW(L"d3d12.dll"),"D3D12CreateVersionedRootSignatureDeserializer");
         std::memcpy(&p.deserialize,&proc,sizeof(proc));
@@ -411,8 +412,24 @@ inline void install(Device* d,Queue* q,Log log)noexcept{
            !patch(resource,11,originalVa,gpuAddress)||!patch(resource,8,originalMap,mapUpload)){
             log("CAMERA unavailable=observer admitted=0");return;
         }
-        active.store(&p,std::memory_order_release);
-        log("CAMERA installed=1 mode=%s",p.live?"live":"observe_only");
-    });}catch(...){log("CAMERA unavailable=exception admitted=0");}
+        observedDevice=device;
+    });
+    if(!observedDevice || observedDevice!=*reinterpret_cast<void***>(d))return;
+    std::lock_guard<std::mutex> lock(p.guard);
+    if(active.load())return;
+    p.log=log;p.device=d;p.queue=q;p.live=wfGame401::worldCamera();
+    p.records.clear();p.rtvs.clear();p.dsvs.clear();p.uploads.clear();p.pending.clear();
+    p.history={};p.frame={};p.view={};p.status="not_submitted";
+    p.started=p.matched=p.incomplete=p.confirmed=false;
+    p.observed=p.frames=p.signatures=p.parsed=p.b6=p.bindings=p.dropped=p.misses=0;
+    p.evictions=p.viewDrops=p.recordDrops=p.pendingDrops=p.projectionMisses=p.mapAdds=p.mapViews=0;
+    p.totalBytes=0;p.trigger.clear();
+    wchar_t folder[MAX_PATH]{};
+    auto n=GetEnvironmentVariableW(L"METAL_FG401_TRIPLET_DIR",folder,MAX_PATH);
+    if(n&&n<MAX_PATH)p.trigger=std::wstring(folder)+L"\\capture.trigger";
+    generation.fetch_add(1,std::memory_order_release);
+    active.store(&p,std::memory_order_release);
+    log("CAMERA installed=1 mode=%s",p.live?"live":"observe_only");
+    }catch(...){log("CAMERA unavailable=exception admitted=0");}
 }
 }

@@ -26,7 +26,8 @@ inline half2 quantize(float2 x, float lo) {
 #if WINOGRAD
     const uint x=gl_WorkGroupID.x*8+(row&3)*2, y=gl_WorkGroupID.y*8+simd*4+(row>>2)*2;
     const device char2 *input=reinterpret_cast<const device char2*>(ScratchBuffer._m0);
-    auto quad=winograd16<15376,true,true>(input+66547328/2+y*15376+x*8+pair,convW,x,y,lane);
+    auto quad=winograd16<15376,true,true>(input+66547328/2+y*15376+x*8+pair,convW,x,y,lane,
+        uint2(MLSR_Optimized_Constants.width,MLSR_Optimized_Constants.height)/2u);
     threadgroup float tile[2*256];
     #pragma clang loop unroll(disable)
     for (uint child=0;child<4;++child) {
@@ -107,6 +108,10 @@ inline half2 quantize(float2 x, float lo) {
 #else
     uint2 pos=uint2((gl_WorkGroupID.x*8+(lane>>2))*2+(sub&1),y*2+(sub>>1));
 #endif
+#if WINOGRAD
+    // Keep every lane participating in the matrix and barrier above.
+    if (pos.x < MLSR_Optimized_Constants.width && pos.y < MLSR_Optimized_Constants.height) {
+#endif
     threadgroup float4 *data=reinterpret_cast<threadgroup float4*>(out+lane*8);
     float4 prediction=data[0]+float4(headB[0],headB[1]);
     float4 recurrent=data[1]+float4(headB[2],headB[3]);
@@ -117,6 +122,7 @@ inline half2 quantize(float2 x, float lo) {
     rw_history_color.write(historyColor.xyzz,pos);
     rw_mlsr_output_color.write(result.xyzz,pos);
 #if WINOGRAD
+    }
     }
 #endif
 }

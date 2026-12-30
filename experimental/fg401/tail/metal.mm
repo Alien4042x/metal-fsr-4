@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <chrono>
 #include <string>
 #include <unistd.h>
@@ -17,6 +18,10 @@
 
 namespace {
 using namespace tail401;
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+__attribute__((used,section("__DATA_CONST,__fg_abi")))
+const uint32_t packedAbi[] = {bridgeVersion,sizeof(Args)};
+#endif
 using Buffer = id<MTLBuffer>;
 using Pipeline = id<MTLComputePipelineState>;
 using Timer = std::chrono::steady_clock;
@@ -86,6 +91,9 @@ struct Graph {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     Pipeline pso[last+1]{};
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+    Schedule schedule{};
+#endif
     Buffer scratch, weights, constants, source, decoded;
     unsigned next = 0, mode, expected;
     explicit Graph([[maybe_unused]] NSString* folder,unsigned m) : mode(m),expected(early(m)?beginEarly(m):start(m)) {
@@ -187,7 +195,11 @@ struct Graph {
                 [encoder setBuffer:weights offset:0 atIndex:1];
                 if (decoded) [encoder setBuffer:decoded offset:0 atIndex:3];
             }
-            Grid shape=grid(j);
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+            const Grid shape=schedule.groups[j];
+#else
+            const Grid shape=grid(j);
+#endif
             [encoder setComputePipelineState:pso[j]];
             [encoder setBuffer:constants offset:constantSize*(j-firstPass) atIndex:2];
             [encoder dispatchThreadgroups:MTLSizeMake(shape.x,shape.y,shape.z)
@@ -229,6 +241,17 @@ struct Graph {
         const unsigned end=prefix?endEarly(mode):last;
         require(a.mode==mode && a.frame==next && a.firstPass==expected && a.src && a.dst &&
                 a.constants && a.size==(prefix?earlyBytes(mode):transfer),"frame contract");
+#if defined(WF_FG_PACKED_ASSETS) && defined(WF_FG402_CUBE)
+        if (!next && prefix) {
+            require(a.schedule.valid(),"invalid 4K dispatch schedule");
+            schedule=a.schedule;
+            const auto earlyGrid=schedule.groups[2], lateGrid=schedule.groups[154];
+            fprintf(stderr,"FG402_GRIDS early=%ux%u late=%ux%u passes=%u\n",
+                    earlyGrid.x,earlyGrid.y,lateGrid.x,lateGrid.y,passes(mode));
+        } else {
+            require(!std::memcmp(&a.schedule,&schedule,sizeof(schedule)),"changed FG schedule");
+        }
+#endif
         if (!weights) {
             require(a.weights,"missing initial weights");
 #ifdef TAIL_CUBE_PINNED

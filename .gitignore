@@ -30,6 +30,7 @@ __pycache__/
 /fsr-hook.command
 *.md
 !/README.md
+!/CHANGELOG.md
 !/docs/build.md
 
 !/docs/install.md
